@@ -30,12 +30,14 @@ export async function backendRequest<T>(params: {
   device?: { name?: string; model?: string; osVersion?: string };
   /** The app's language, so localised content comes back in it (as on mobile). */
   locale?: 'en' | 'ar' | null;
+  userAgent?: string | null;
   signal?: AbortSignal;
 }): Promise<BackendResponse<T>> {
-  const { method, path, body, accessToken, deviceId, device, locale, signal } = params;
+  const { method, path, body, accessToken, deviceId, device, locale, userAgent, signal } = params;
 
   const headers: Record<string, string> = { accept: 'application/json' };
   if (locale) headers['accept-language'] = locale;
+  if (userAgent) headers['user-agent'] = userAgent;
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (accessToken) headers['authorization'] = `Bearer ${accessToken}`;
   headers['x-client'] = 'web';

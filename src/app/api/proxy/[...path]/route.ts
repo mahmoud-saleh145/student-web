@@ -128,6 +128,10 @@ async function handleProxy(
   // college they had just picked.
   const url = new URL(request.url);
   const queryString = url.searchParams.toString();
+  const isRedgePlayback = /^playback\/tickets\/[\w-]+\/(?:widevine|dash\/[\w-]+\/manifest\.mpd)$/.test(pathStr);
+  const userAgent = method === 'POST' && /^playback\/videos\/[\w-]+\/ticket$/.test(pathStr)
+    ? request.headers.get('user-agent')?.slice(0, 512)
+    : undefined;
   const backendPath = queryString ? `${pathStr}?${queryString}` : pathStr;
 
   const accessToken = await getAccessToken();
@@ -167,10 +171,12 @@ async function handleProxy(
       accessToken,
       deviceId,
       locale,
+      userAgent,
     });
 
     const response = NextResponse.json({ success: true, data: result.data, meta: result.meta });
     if (isNewDevice) setDeviceIdCookie(response, deviceId);
+    if (isRedgePlayback) response.headers.set('cache-control', 'private, no-store');
     syncProfileSnapshot(response, method, pathStr, result.data);
     return response;
   } catch (e) {
@@ -265,6 +271,7 @@ async function handleProxy(
         accessToken: outcome.accessToken,
         deviceId,
         locale,
+        userAgent,
       });
 
       const response = NextResponse.json({
@@ -278,6 +285,7 @@ async function handleProxy(
         refreshToken: outcome.refreshToken,
       });
       if (isNewDevice) setDeviceIdCookie(response, deviceId);
+      if (isRedgePlayback) response.headers.set('cache-control', 'private, no-store');
       syncProfileSnapshot(response, method, pathStr, retryResult.data);
 
       return response;

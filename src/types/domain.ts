@@ -209,6 +209,7 @@ export interface PlaybackTicket {
     licenseUrl: string | null;
     certificateUrl: string | null;
     licenseHeaders: Record<string, string>;
+    licenseTransport?: 'redge-proxy';
   };
   /** TEMPORARY playback hotfix: signed Gumlet embed-player URL, when the backend enables it. */
   embedUrl?: string | null;

@@ -19,6 +19,7 @@ import { readPlaybackSessionFlagEnv, resolvePlaybackSessionMode } from '@/lib/pl
 import { broadcastPlaybackReleased, createPlaybackTabLock, openPlaybackChannel } from '@/lib/playback-tab-lock';
 import { terminationErrorCode } from '@/lib/playback-termination';
 import { WEB_REQUEST_HEADER } from '@/lib/web-request';
+import { redgeProxyRoutes } from '@/lib/redge-transport';
 import { qk } from '@/lib/query-keys';
 import { useSession, useTranslation } from '@/lib/session-context';
 import { usePlayerStore } from '@/store/stores';
@@ -92,6 +93,18 @@ async function requestPlaybackTicket(videoId: string): Promise<PlaybackTicket> {
   const body = playbackTicketRequestBody(platform);
   const requestTicket = (payload: object) =>
     api.post<PlaybackTicket>(`playback/videos/${videoId}/ticket`, payload);
+  if (process.env.NEXT_PUBLIC_REDGE_WIDEVINE === 'true' && platform === 'web' &&
+      /Windows NT (?:10|11)\.0/.test(navigator.userAgent) &&
+      /(?:Chrome|Edg)\/\d+/.test(navigator.userAgent)) {
+    const ticket = await requestTicket({ platform, delivery: 'auto' }).catch((error: unknown) => {
+      if (isRejectedDeliveryField(error)) return requestTicket(body);
+      throw error;
+    });
+    if (ticket.drm.licenseTransport !== 'redge-proxy') return ticket;
+    if (ticket.drm.scheme !== 'widevine') throw new Error('Protected playback unavailable');
+    const routes = redgeProxyRoutes(ticket.ticketId, videoId);
+    return { ...ticket, manifestUrl: routes.manifest, drm: { ...ticket.drm, licenseUrl: routes.license } };
+  }
   return requestTicket(body).catch((e: unknown) => {
     if (body.delivery && isRejectedDeliveryField(e)) return requestTicket({ platform });
     throw e;
@@ -154,9 +167,15 @@ function ProtectedPlayer({
   // never switch a lesson that is already playing between the two paths.
   const [latchedSessionMode, setLatchedSessionMode] = React.useState<boolean | null>(null);
   React.useEffect(() => {
-    if (ticket && latchedSessionMode === null) setLatchedSessionMode(computedSessionMode);
+    if (ticket && latchedSessionMode === null) {
+      setLatchedSessionMode(computedSessionMode || ticket.drm.licenseTransport === 'redge-proxy');
+    }
   }, [ticket, latchedSessionMode, computedSessionMode]);
-  const sessionMode = latchedSessionMode ?? computedSessionMode;
+  const redge = ticket?.drm.licenseTransport === 'redge-proxy';
+  // Shaka's Redge request filter replaces these stable entry URLs with the
+  // current ticket's routes. Changing the props on rotation restarts the CDM.
+  const redgeEntryRoutes = redge ? redgeProxyRoutes('active', videoId) : undefined;
+  const sessionMode = redge || (latchedSessionMode ?? computedSessionMode);
   const sessionRef = React.useRef<PlaybackSession<PlaybackTicket> | null>(null);
   // The live session and its pending stop, so React StrictMode's dev-only
   // unmount/remount of the same ticket reuses the session instead of
@@ -236,7 +255,10 @@ function ProtectedPlayer({
     lastWallTimeRef.current = now;
   }, []);
 
+  const ticketLoadInFlight = React.useRef<string | null>(null);
   const loadTicket = React.useCallback(async () => {
+    if (ticketLoadInFlight.current === videoId) return;
+    ticketLoadInFlight.current = videoId;
     setLoading(true);
     setError(null);
     try {
@@ -244,13 +266,17 @@ function ProtectedPlayer({
         requestPlaybackTicket(videoId),
         api.get<{ used: number; limit: number; remaining: number }>(`playback/videos/${videoId}/allowance`).catch(() => null),
       ]);
+      if (ticketLoadInFlight.current !== videoId) return;
       ticketRef.current = tk;
       setTicket(tk);
       setAllowance(al);
     } catch (e) {
       setError(e instanceof ApiError ? e : new ApiError({ code: 'UNKNOWN', status: 0, message: String(e) }));
     } finally {
-      setLoading(false);
+      if (ticketLoadInFlight.current === videoId) {
+        ticketLoadInFlight.current = null;
+        setLoading(false);
+      }
     }
   }, [videoId]);
 
@@ -483,6 +509,9 @@ function ProtectedPlayer({
     if (sessionMode) return;
     const video = videoRef.current;
     return () => {
+      // The initial legacy effect can clean up when the first Redge ticket
+      // enables session mode. Its grant belongs to the session effect.
+      if (ticketRef.current?.drm.licenseTransport === 'redge-proxy') return;
       const id = ticketRef.current?.ticketId;
       if (id) void api.delete(`playback/tickets/${id}`).catch(() => {});
       if (video) {
@@ -579,12 +608,21 @@ function ProtectedPlayer({
             </>
           ) : isDrmPlayback ? (
             <DrmVideo
-              manifestUrl={ticket.manifestUrl}
+              manifestUrl={redgeEntryRoutes?.manifest ?? ticket.manifestUrl}
               drm={{
-                licenseUrl: ticket.drm.licenseUrl,
+                licenseUrl: redgeEntryRoutes?.license ?? ticket.drm.licenseUrl,
+                redgeVideoId: ticket.drm.licenseTransport === 'redge-proxy' ? videoId : undefined,
                 certificateUrl: ticket.drm.certificateUrl,
                 scheme: ticket.drm.scheme,
               }}
+              getRedgeTicket={redge ? () => {
+                const live = ticketRef.current;
+                const session = sessionRef.current;
+                return live?.drm.licenseTransport === 'redge-proxy' && !session?.isStopped && !session?.isParked
+                  ? live : null;
+              } : undefined}
+              renewRedgeTicket={redge ? () => sessionRef.current?.beat() : undefined}
+              initialPosition={redge ? ticket.resumePositionSeconds : undefined}
               captions={ticket.captions}
               captionsEnabled={captionsEnabled}
               watermark={ticket.watermark}

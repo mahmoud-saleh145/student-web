@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it } from 'node:test';
+import { describe, it, test } from 'node:test';
 
 import { streamingConfigForNativeHls } from '../../lib/fairplay-native-hls.ts';
 
@@ -51,12 +51,8 @@ describe('DrmVideo Shaka wiring', () => {
     assert.match(shakaTypes, /export = shaka;/);
   });
 
-  it('keeps the DRM settings intact', () => {
-    // Requested robustness must not be weakened to make playback "work".
-    assert.match(DrmVideo, /videoRobustness: \['HW_SECURE_ALL'\]/);
-    assert.match(DrmVideo, /audioRobustness: \['HW_SECURE_ALL'\]/);
-    // No software-only fallback may be reintroduced.
-    assert.doesNotMatch(DrmVideo, /'SW_SECURE_CRYPTO'/);
+  it('applies explicit software Widevine only to Redge and preserves the legacy DRM branch', () => {
+    assert.match(code, /\[widevine\]: redgeVideoId \? \{\s*videoRobustness: 'SW_SECURE_DECODE',\s*audioRobustness: 'SW_SECURE_CRYPTO',\s*\} : \{\s*videoRobustness: \['HW_SECURE_ALL'\],\s*audioRobustness: \['HW_SECURE_ALL'\]/);
   });
 
   it('never references the absent shaka.drm namespace or gumlet helper', () => {
@@ -157,7 +153,7 @@ describe('DrmVideo Shaka wiring', () => {
 
     // Both the error event and the load() rejection must use it.
     const handler = code.slice(code.indexOf("addEventListener('error'"));
-    assert.match(handler.slice(0, 2000), /fairPlayStageFromErrorDetail\(detail\)/);
+    assert.match(handler.slice(0, handler.indexOf("mark('MANIFEST')")), /fairPlayStageFromErrorDetail\(detail\)/);
     const catchBlock = code.slice(code.indexOf('} catch (e) {'));
     assert.match(catchBlock.slice(0, 2000), /fairPlayStageFromErrorDetail\(/);
   });
@@ -252,7 +248,7 @@ it('still refuses to play without a licence or a manifest', () => {
     );
     const errorHandler = code.slice(code.indexOf("addEventListener('error'"));
     assert.match(
-      errorHandler.slice(0, 2400),
+      errorHandler.slice(0, errorHandler.indexOf("mark('MANIFEST')")),
       /markRoute\(\);/,
       'route must be recorded on the failure path too',
     );
@@ -652,7 +648,7 @@ describe('DrmVideo on a Mac in a non-Safari browser', () => {
       /const macNoKeySystem =\s*macNeedsSafari && code === shaka\.util\.Error\.Code\.REQUESTED_KEY_SYSTEM_CONFIG_UNAVAILABLE;/,
     );
     const handler = code.slice(code.indexOf("addEventListener('error'"));
-    assert.match(handler.slice(0, 1500), /macNoKeySystem\s*\?\s*MAC_USE_SAFARI_MESSAGE/);
+    assert.match(handler, /macNoKeySystem\s*\?\s*MAC_USE_SAFARI_MESSAGE/);
     // The load() rejection, where Shaka reports the same refusal on this path.
     const catchBlock = code.slice(code.indexOf('} catch (e) {'));
     assert.match(
@@ -664,8 +660,27 @@ describe('DrmVideo on a Mac in a non-Safari browser', () => {
   it('does not weaken the Widevine request to make a Mac play', () => {
     // The fix is routing (Safari -> FairPlay) and messaging, never robustness.
     assert.match(DrmVideo, /videoRobustness: \['HW_SECURE_ALL'\]/);
-    assert.doesNotMatch(DrmVideo, /'SW_SECURE_CRYPTO'/);
-    assert.doesNotMatch(DrmVideo, /'SW_SECURE_DECODE'/);
     assert.doesNotMatch(code, /macNeedsSafari[^\n]*Robustness/);
   });
+});
+
+test('disposed player initialization stops before installing Redge filters or loading media', () => {
+  assert.match(code, /await player\.attach\(video\);\s*if \(disposed\) return;/);
+});
+
+test('Redge distinguishes initial load, expiry recovery, certificate and license in its local trace', () => {
+  assert.match(code, /if \(redgeVideoId\) \{\s*mark\('RD_INITIAL_LOAD'\);\s*await player\.load/);
+  assert.match(code, /Code\.EXPIRED\) \{\s*mark\('RD_CDM_EXPIRED'\)/);
+  assert.match(code, /mark\('RD_EXPIRY_RELOAD'\);\s*void restoreExpiredLicense\(\)/);
+  assert.match(code, /mark\(challenge\.byteLength < 50 \? 'RD_CERT_REQ' : 'RD_LICENSE_REQ'\)/);
+  assert.match(code, /data-redge-test-trace=\{process\.env\.NODE_ENV === 'development'/);
+});
+
+test('Redge exposes quality selection for multiple authorized heights and keeps the watermark inside fullscreen', () => {
+  assert.match(code, /drm\.redgeVideoId && !fatal && qualityHeights\.length > 1/);
+  assert.match(code, /player\.configure\(\{ abr: \{ enabled: false \} \}\);\s*player\.selectVariantTrack\(target, true\)/);
+  assert.match(code, /ref=\{protectedAreaRef\}[\s\S]*<Watermark/);
+  assert.match(code, /controlsList=\{drm\.redgeVideoId \? 'nofullscreen noplaybackrate' : undefined\}/);
+  assert.match(code, /area\.requestFullscreen\(\)/);
+  assert.match(code, /video\.defaultPlaybackRate = rate;[\s\S]*player\.cancelTrickPlay\(\)/);
 });
