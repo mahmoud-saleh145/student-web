@@ -83,8 +83,18 @@ const MAC_USE_SAFARI_MESSAGE =
  *     makes no such claim. The level is not observable from EME.
  */
 
+import { allowRedgeLicenseRecovery, RedgeMediaRoutes, redgeManifestUrls, redgeProxyRoutes, wrapRedgeChallenge, unwrapRedgeResponse } from '@/lib/redge-transport';
+import { PLAYBACK_RATES, usePlayerStore } from '@/store/stores';
+import { WEB_REQUEST_HEADER } from '@/lib/web-request';
+
+function setProtectedPlaybackRate(player: shaka.Player, video: HTMLVideoElement, rate: number) {
+  video.defaultPlaybackRate = rate;
+  // Shaka keeps the requested rate while buffering and leaves paused media paused.
+  player.cancelTrickPlay();
+}
 /** What the backend ticket hands the player. */
 export type DrmTicket = {
+  redgeVideoId?: string;
   /** Short-lived, asset-scoped Widevine/FairPlay licence URL, signed server-side. */
   licenseUrl: string | null;
   certificateUrl: string | null;
@@ -93,6 +103,9 @@ export type DrmTicket = {
 
 type Props = {
   manifestUrl: string;
+  getRedgeTicket?: () => { ticketId: string; expiresAt: string } | null;
+  renewRedgeTicket?: () => Promise<void> | undefined;
+  initialPosition?: number;
   drm: DrmTicket;
   captions: { language: string; label: string; url: string; isDefault: boolean }[];
   captionsEnabled: boolean;
@@ -119,6 +132,9 @@ type Props = {
 
 export default function DrmVideo({
   manifestUrl,
+  getRedgeTicket,
+  renewRedgeTicket,
+  initialPosition,
   drm,
   captions,
   captionsEnabled,
@@ -134,8 +150,15 @@ export default function DrmVideo({
   onWaiting,
   onMediaElement,
 }: Props) {
+  const protectedAreaRef = React.useRef<HTMLDivElement | null>(null);
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
   const playerRef = React.useRef<shaka.Player | null>(null);
+  const [qualityHeights, setQualityHeights] = React.useState<number[]>([]);
+  const [quality, setQuality] = React.useState('auto');
+  const [qualityBusy, setQualityBusy] = React.useState(false);
+  const rate = usePlayerStore((state) => state.rate);
+  const setRate = usePlayerStore((state) => state.setRate);
+  const arabic = typeof document !== 'undefined' && document.documentElement.lang.startsWith('ar');
   const [fatal, setFatal] = React.useState<string | null>(null);
   // Sanitised stage code, rendered on screen as well as logged. A student on a
   // phone has no console, so a code only in the console is a code nobody can
@@ -216,6 +239,8 @@ export default function DrmVideo({
     onWaiting,
     onMediaElement,
   });
+  const redgeCallbacks = React.useRef({ getRedgeTicket, renewRedgeTicket, initialPosition });
+  redgeCallbacks.current = { getRedgeTicket, renewRedgeTicket, initialPosition };
   cbs.current = {
     onTerminate,
     onError,
@@ -231,10 +256,16 @@ export default function DrmVideo({
 
   React.useEffect(() => {
     let disposed = false;
+    let abortRedge: (() => void) | undefined;
     let video: HTMLVideoElement | null = null;
 
     traceStartRef.current = performance.now();
     setTrace([]);
+    if (drm.redgeVideoId) {
+      setQualityHeights([]);
+      setQuality('auto');
+      setQualityBusy(false);
+    }
 
     (async () => {
       if (!videoRef.current) return;
@@ -320,6 +351,76 @@ export default function DrmVideo({
 
       // Always attach. Required on BOTH paths; see above.
       await player.attach(video);
+      if (disposed) return;
+
+      const redgeVideoId = drm.redgeVideoId;
+      const updateQualityOptions = () => {
+        const heights = player.getVariantTracks().flatMap(({ height }) => height ? [height] : []);
+        setQualityHeights([...new Set(heights)].sort((a, b) => a - b));
+      };
+      const redgeCompatibilityMessage = () => document.documentElement.lang.startsWith('ar')
+        ? 'لا يمكن تشغيل هذا الفيديو على جهازك بالإعدادات الحالية لأن متطلبات الحماية غير متوفرة. جرّب إصدارًا حديثًا من Chrome أو Edge، أو استخدم تطبيق Student Center.'
+        : 'This browser could not enable the required video protection. Try an updated Chrome or Edge, or use the Student Center app.';
+      const currentRedgeGrant = () => {
+        const ticket = redgeCallbacks.current.getRedgeTicket?.();
+        return ticket && Date.parse(ticket.expiresAt) > Date.now() ? ticket : null;
+      };
+      if (redgeVideoId) {
+        const engine = player.getNetworkingEngine();
+        if (!engine) throw new Error('Protected playback unavailable');
+        const types = shaka.net.NetworkingEngine.RequestType;
+        const currentTicket = () => currentRedgeGrant()?.ticketId ?? null;
+        const manifestRequests = new AbortController();
+        abortRedge = () => manifestRequests.abort();
+        const routes = new RedgeMediaRoutes(currentTicket, async (ticketId) => {
+          const response = await fetch(redgeProxyRoutes(ticketId, redgeVideoId).manifest, {
+            cache: 'no-store',
+            redirect: 'error',
+            credentials: 'same-origin',
+            signal: AbortSignal.any([manifestRequests.signal, AbortSignal.timeout(10_000)]),
+          });
+          if (!response.ok) throw new Error('Playback manifest unavailable');
+          return redgeManifestUrls(new TextDecoder().decode(unwrapRedgeResponse(await response.arrayBuffer(), 'manifest')));
+        });
+        let lastRenewal = -Infinity;
+        let renewing: Promise<void> | undefined;
+        engine.registerRequestFilter(async (type, request) => {
+          if (type !== types.LICENSE && type !== types.SEGMENT && type !== types.MANIFEST) return;
+          if (!currentTicket() && !renewing && Date.now() - lastRenewal >= 5000) {
+            lastRenewal = Date.now();
+            renewing = Promise.resolve(redgeCallbacks.current.renewRedgeTicket?.()).finally(() => { renewing = undefined; });
+          }
+          if (renewing) await renewing;
+          const ticketId = currentTicket();
+          if (!ticketId || disposed) throw new Error('Playback ticket unavailable');
+          if (type === types.SEGMENT) {
+            request.uris = await routes.media(request.uris);
+            return;
+          }
+          const target = redgeProxyRoutes(ticketId, redgeVideoId);
+          request.uris = [type === types.LICENSE ? target.license : target.manifest];
+          if (type !== types.LICENSE) return;
+          if (!request.body) throw new Error('Invalid playback challenge');
+          const challenge = request.body;
+          mark(challenge.byteLength < 50 ? 'RD_CERT_REQ' : 'RD_LICENSE_REQ');
+          request.body = new TextEncoder().encode(wrapRedgeChallenge(challenge, redgeVideoId)).buffer;
+          request.headers['content-type'] = 'application/json';
+          request.headers[WEB_REQUEST_HEADER] = '1';
+          request.retryParameters = { ...request.retryParameters, maxAttempts: 1 };
+        });
+        engine.registerResponseFilter((type, response) => {
+          if (type === types.LICENSE || type === types.MANIFEST) {
+            response.data = unwrapRedgeResponse(response.data, type === types.LICENSE ? 'payload' : 'manifest');
+            if (type === types.LICENSE) mark('RD_DRM_RESPONSE');
+            if (type === types.MANIFEST) {
+              const urls = redgeManifestUrls(new TextDecoder().decode(response.data));
+              const manifestTicket = urls[0] ? new URL(urls[0]).searchParams.get('tid') : null;
+              if (!manifestTicket) throw new Error('Playback manifest has no ticket');
+              routes.remember(manifestTicket, urls);
+            }
+          }
+        });
+      }
 
       // Shaka's own default init-data transform, read before anything overrides
       // it. The FairPlay branch below wraps it for the trace and delegates to it.
@@ -404,9 +505,12 @@ export default function DrmVideo({
             ? Object.fromEntries(fairPlayKeySystemList.map((ks) => [ks, drm.licenseUrl]))
             : { [widevine]: drm.licenseUrl },
           advanced: {
-            // Requested robustness only. No SW fallback: a software-only CDM
-            // fails here rather than silently playing an unprotected stream.
-            [widevine]: {
+            // Redge admits protected software decoding on the supported
+            // desktop browsers. Shaka 4 expects a robustness string.
+            [widevine]: redgeVideoId ? {
+              videoRobustness: 'SW_SECURE_DECODE',
+              audioRobustness: 'SW_SECURE_CRYPTO',
+            } : {
               videoRobustness: ['HW_SECURE_ALL'],
               audioRobustness: ['HW_SECURE_ALL'],
             },
@@ -521,10 +625,63 @@ export default function DrmVideo({
       }
 
       // --- lifecycle --------------------------------------------------------
+      let redgeLoaded = false;
+      let restoringLicense = false;
+      let lastLicenseRestore: { ticketId: string; startedAt: number } | null = null;
+      const restoreExpiredLicense = async () => {
+        if (!video) return;
+        setQualityBusy(true);
+        try {
+          const position = video.currentTime;
+          const speed = usePlayerStore.getState().rate;
+          const playing = !video.paused;
+          const selected = player.getVariantTracks().find((track) => track.active);
+          const automatic = player.getConfiguration().abr.enabled;
+          await player.load(manifestUrl, position);
+          if (disposed) return;
+          if (!currentRedgeGrant()) {
+            video.pause();
+            await player.unload();
+            throw new Error('Playback ticket unavailable');
+          }
+          setProtectedPlaybackRate(player, video, speed);
+          if (!automatic && selected) {
+            const matching = player.getVariantTracks().find((track) =>
+              track.height === selected.height && track.bandwidth === selected.bandwidth &&
+              track.language === selected.language);
+            if (matching) {
+              player.selectVariantTrack(matching, true);
+            } else {
+              player.configure({ abr: { enabled: true } });
+              setQuality('auto');
+            }
+          }
+          updateQualityOptions();
+          if (playing) void video.play().catch(() => undefined);
+        } catch {
+          if (!disposed) setFatal('Protected playback could not resume. Please reload the lesson.');
+        } finally {
+          restoringLicense = false;
+          if (!disposed) setQualityBusy(false);
+        }
+      };
       player.addEventListener('error', (event: unknown) => {
         if (disposed) return;
         const detail = (event as { detail?: { code?: number; message?: string; data?: unknown } }).detail;
         const code = detail?.code ?? 0;
+        if (restoringLicense) return;
+        if (redgeVideoId && redgeLoaded && code === shaka.util.Error.Code.EXPIRED) {
+          mark('RD_CDM_EXPIRED');
+          const live = currentRedgeGrant();
+          const now = Date.now();
+          if (live && allowRedgeLicenseRecovery(live, lastLicenseRestore, now)) {
+            lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
+            restoringLicense = true;
+            mark('RD_EXPIRY_RELOAD');
+            void restoreExpiredLicense();
+            return;
+          }
+        }
         const name = Object.entries(shaka.util.Error.Code).find(([, v]) => v === code)?.[0] ?? 'UNKNOWN';
 
         // A licence rejection is a distinct, reportable class of failure: it
@@ -546,7 +703,9 @@ export default function DrmVideo({
           macNoKeySystem
             ? MAC_USE_SAFARI_MESSAGE
             : isLicence
-            ? 'This browser or device is not permitted to play protected video.'
+            ? redgeVideoId && code === shaka.util.Error.Code.REQUESTED_KEY_SYSTEM_CONFIG_UNAVAILABLE
+              ? redgeCompatibilityMessage()
+              : 'This browser or device is not permitted to play protected video.'
             : !isFairPlay && code === shaka.util.Error.Code.VIDEO_ERROR
               ? // VIDEO_ERROR (3016) is raised from the media element for ANY
                 // media failure after load: its payload carries MediaError.code
@@ -595,7 +754,12 @@ export default function DrmVideo({
 
       try {
         mark('MANIFEST');
-        await player.load(manifestUrl);
+        if (redgeVideoId) {
+          mark('RD_INITIAL_LOAD');
+          await player.load(manifestUrl, redgeCallbacks.current.initialPosition);
+        }
+        else await player.load(manifestUrl);
+        redgeLoaded = Boolean(redgeVideoId);
       } catch (e) {
         if (disposed) return;
         const code = (e as { code?: number })?.code;
@@ -621,7 +785,9 @@ export default function DrmVideo({
             : code === shaka.util.Error.Code.REQUESTED_KEY_SYSTEM_CONFIG_UNAVAILABLE
               ? macNeedsSafari
                 ? MAC_USE_SAFARI_MESSAGE
-                : 'This browser or device is not permitted to play protected video.'
+                : redgeVideoId
+                  ? redgeCompatibilityMessage()
+                  : 'This browser or device is not permitted to play protected video.'
               : `Could not start protected playback (${name}). Please reload the lesson.`,
         );
         const reported = fpStage ? `DRM_FAIRPLAY_${fpStage}` : `DRM_PLAYBACK_${name}`;
@@ -631,6 +797,10 @@ export default function DrmVideo({
         return;
       }
       if (disposed) return;
+      if (redgeVideoId) {
+        if (video) setProtectedPlaybackRate(player, video, usePlayerStore.getState().rate);
+        updateQualityOptions();
+      }
       mark('LOADED');
       markRoute();
       mark(`KS_${keySystemToken(player.keySystem())}`);
@@ -679,6 +849,14 @@ export default function DrmVideo({
       if (mediaElement && !disposed) cbs.current.onMediaElement?.(mediaElement);
     })().catch((e: unknown) => {
       if (disposed) return;
+      if (drm.redgeVideoId) {
+        setFatal(document.documentElement.lang.startsWith('ar')
+          ? 'تعذّر بدء تشغيل الفيديو المحمي. أعد تحميل الدرس وحاول مرة أخرى.'
+          : 'Protected playback could not start. Reload the lesson and try again.');
+        setStage('DRM_REDGE_INIT_FAILED');
+        cbs.current.onError?.('DRM_REDGE_INIT_FAILED');
+        return;
+      }
       const msg = e instanceof Error ? e.message : String(e);
       setFatal(msg);
       cbs.current.onError?.(`DRM_INIT_${msg}`);
@@ -686,6 +864,7 @@ export default function DrmVideo({
 
     return () => {
       disposed = true;
+      abortRedge?.();
       cbs.current.onMediaElement?.(null);
       // Stop the CDM and release the licence immediately on unmount/navigation.
       if (playerRef.current) {
@@ -694,24 +873,101 @@ export default function DrmVideo({
       }
       void video;
     };
-  }, [manifestUrl, drm.scheme, drm.licenseUrl, drm.certificateUrl, captionsEnabled, captions, mark, markMediaState]);
+  }, [manifestUrl, drm.scheme, drm.licenseUrl, drm.certificateUrl, drm.redgeVideoId, captionsEnabled, captions, mark, markMediaState]);
+
+  const changeQuality = (value: string) => {
+    const player = playerRef.current;
+    if (!player || qualityBusy) return;
+    if (value === 'auto') {
+      player.configure({ abr: { enabled: true } });
+      setQuality(value);
+      return;
+    }
+    const variants = player.getVariantTracks();
+    const active = variants.find((track) => track.active);
+    const target = variants.find((track) => track.height === Number(value) && track.audioId === active?.audioId)
+      ?? variants.find((track) => track.height === Number(value));
+    if (!target) return;
+    player.configure({ abr: { enabled: false } });
+    player.selectVariantTrack(target, true);
+    setQuality(value);
+  };
+  const toggleProtectedFullscreen = () => {
+    const area = protectedAreaRef.current;
+    if (!area) return;
+    const change = document.fullscreenElement === area
+      ? document.exitFullscreen()
+      : area.requestFullscreen();
+    void change.catch(() => undefined);
+  };
 
   return (
-    <div ref={undefined} className="relative mx-auto w-full max-w-5xl" data-protected>
+    <div
+      ref={protectedAreaRef}
+      className="group relative mx-auto w-full max-w-5xl fullscreen:max-w-none fullscreen:bg-black fullscreen:text-white"
+      data-protected
+      data-redge-test-trace={process.env.NODE_ENV === 'development' && drm.redgeVideoId ? formatTrace(trace, '>') : undefined}
+    >
       <video
         ref={videoRef}
         controls
+        controlsList={drm.redgeVideoId ? 'nofullscreen noplaybackrate' : undefined}
         playsInline
         crossOrigin="anonymous"
-        className="aspect-video w-full select-none rounded-lg bg-black"
+        className="aspect-video w-full select-none rounded-lg bg-black group-fullscreen:max-h-[calc(100dvh-3rem)]"
       />
+
+      {drm.redgeVideoId && !fatal && qualityHeights.length > 0 ? (
+        <>
+          <button
+            type="button"
+            className="mt-2 me-3 rounded border border-current px-2 py-1 text-sm"
+            onClick={toggleProtectedFullscreen}
+          >
+            {arabic ? 'ملء الشاشة' : 'Toggle fullscreen'}
+          </button>
+          <label className="me-3 inline-flex items-center gap-2 text-sm">
+            {arabic ? 'سرعة التشغيل' : 'Playback speed'}
+            <select
+              className="rounded border border-current bg-transparent px-2 py-1"
+              value={rate}
+              disabled={qualityBusy}
+              onChange={(event) => {
+                const selected = PLAYBACK_RATES.find((speed) => String(speed) === event.target.value);
+                if (selected === undefined || !playerRef.current || !videoRef.current) return;
+                setProtectedPlaybackRate(playerRef.current, videoRef.current, selected);
+                setRate(selected);
+              }}
+            >
+              {PLAYBACK_RATES.map((speed) => <option key={speed} value={speed}>{speed}×</option>)}
+            </select>
+          </label>
+        </>
+      ) : null}
+
+      {drm.redgeVideoId && !fatal && qualityHeights.length > 1 ? (
+        <label className="mt-2 inline-flex items-center gap-2 text-sm">
+          {arabic ? 'جودة الفيديو' : 'Video quality'}
+          <select
+            className="rounded border border-current bg-transparent px-2 py-1"
+            value={quality}
+            disabled={qualityBusy}
+            onChange={(event) => changeQuality(event.target.value)}
+          >
+            <option value="auto">{arabic ? 'تلقائية' : 'Auto'}</option>
+            {qualityHeights.map((height) => <option key={height} value={height}>{height}p</option>)}
+          </select>
+        </label>
+      ) : null}
 
       {fatal ? (
         <div
           role="alert"
           className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-lg bg-black/95 p-6 text-center text-white"
         >
-          <p className="text-sm font-semibold text-danger">Protected playback unavailable</p>
+          <p className="text-sm font-semibold text-danger">
+            {drm.redgeVideoId && arabic ? 'تشغيل الفيديو المحمي غير متاح' : 'Protected playback unavailable'}
+          </p>
           <p className="max-w-md text-xs text-white/70">{fatal}</p>
           {stage ? (
             <p

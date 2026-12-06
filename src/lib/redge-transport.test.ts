@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { allowRedgeLicenseRecovery, redgeProxyRoutes, unwrapRedgeResponse, wrapRedgeChallenge } from './redge-transport.ts';
+
+test('license expiry recovery requires a live grant and cannot loop across quick rotations', () => {
+  const now = 40_000;
+  const grant = { ticketId: 'current', expiresAt: new Date(now + 20_000).toISOString() };
+  assert.equal(allowRedgeLicenseRecovery(grant, null, now), true);
+  assert.equal(allowRedgeLicenseRecovery(null, null, now), false);
+  assert.equal(allowRedgeLicenseRecovery({ ...grant, expiresAt: new Date(now).toISOString() }, null, now), false);
+  assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'current', startedAt: 0 }, now), false);
+  assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'past', startedAt: now - 9_999 }, now), false);
+  assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'past', startedAt: now - 10_000 }, now), true);
+});
+
+test('Redge proxy paths only accept ticket and video identifiers', () => {
+  assert.deepEqual(redgeProxyRoutes('ticket_1', 'video-1'), {
+    manifest: '/api/proxy/playback/tickets/ticket_1/dash/video-1/manifest.mpd',
+    license: '/api/proxy/playback/tickets/ticket_1/widevine',
+  });
+  assert.throws(() => redgeProxyRoutes('../admin', 'video-1'));
+});
+
+test('Redge distinguishes certificate and license challenges and preserves bytes', () => {
+  assert.deepEqual(JSON.parse(wrapRedgeChallenge(Uint8Array.of(0, 255).buffer, 'v')), {
+    videoId: 'v', kind: 'certificate', payload: 'AP8=',
+  });
+  assert.equal(JSON.parse(wrapRedgeChallenge(new ArrayBuffer(50), 'v')).kind, 'license');
+  assert.equal(JSON.parse(wrapRedgeChallenge(Uint8Array.of(42, 0, 255, 42).subarray(1, 3), 'v')).payload, 'AP8=');
+  assert.throws(() => wrapRedgeChallenge(new ArrayBuffer(0), 'v'));
+});
+
+test('Redge only unwraps successful envelopes', () => {
+  const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).buffer;
+  assert.deepEqual(new Uint8Array(unwrapRedgeResponse(
+    encode({ success: true, data: { payload: 'AP8=' } }), 'payload',
+  )), Uint8Array.of(0, 255));
+  assert.equal(new TextDecoder().decode(unwrapRedgeResponse(
+    encode({ success: true, data: { manifest: '<MPD/>' } }), 'manifest',
+  )), '<MPD/>');
+  assert.throws(() => unwrapRedgeResponse(encode({ success: false }), 'payload'));
+});
+
+test('coalesces media refresh after a short-lived ticket rotates without changing the media object', async () => {
+  const { RedgeMediaRoutes } = await import('./redge-transport.ts');
+  let now = 1000;
+  let ticketId = 'old';
+  let loads = 0;
+  const media = (ticket: string, exp: number, object = 'video-480.mp4') =>
+    'https://media.example/dash/v/g/' + object + '?tid=' + ticket + '&exp=' + exp + '&sig=test';
+  const routes = new RedgeMediaRoutes(
+    () => ticketId,
+    async () => { loads++; return [media('new', 4)]; },
+    () => now,
+  );
+  routes.remember('old', [media('old', 2)]);
+  assert.deepEqual(await routes.media([media('old', 2)]), [media('old', 2)]);
+  now = 2000;
+  ticketId = 'new';
+  const results = await Promise.all([routes.media([media('old', 2)]), routes.media([media('old', 2)])]);
+  assert.deepEqual(results, [[media('new', 4)], [media('new', 4)]]);
+  assert.equal(loads, 1);
+  await assert.rejects(routes.media([media('old', 2, 'video-720.mp4')]));
+  now = 4000;
+  await assert.rejects(routes.media([media('old', 2)]));
+});
+
+test('refuses a manifest refreshed for a superseded ticket and never substitutes another generation', async () => {
+  const { RedgeMediaRoutes } = await import('./redge-transport.ts');
+  let ticketId = 'new';
+  const original = 'https://media.example/dash/v/g/video-480.mp4?tid=old&exp=2&sig=test';
+  const later = 'https://media.example/dash/v/other/video-480.mp4?tid=latest&exp=4&sig=test';
+  const routes = new RedgeMediaRoutes(() => ticketId, async (id) => {
+    if (id === 'new') ticketId = 'latest';
+    return [later];
+  }, () => 2000);
+  await assert.rejects(routes.media([original]));
+  await assert.rejects(routes.media([original]));
+});
+
+test('denies a revoked ticket after its manifest request has started', async () => {
+  const { RedgeMediaRoutes } = await import('./redge-transport.ts');
+  let active: string | null = 'new';
+  const old = 'https://media.example/dash/v/g/audio.mp4?tid=old&exp=2&sig=test';
+  const next = 'https://media.example/dash/v/g/audio.mp4?tid=new&exp=4&sig=test';
+  const routes = new RedgeMediaRoutes(() => active, async () => {
+    active = null;
+    return [next];
+  }, () => 2000);
+  await assert.rejects(routes.media([old]));
+});
+
+test('cannot adopt a response bound to a different ticket or use an alternate origin', async () => {
+  const { RedgeMediaRoutes } = await import('./redge-transport.ts');
+  const next = 'https://media.example/dash/v/g/audio.mp4?tid=new&exp=4&sig=test';
+  const routes = new RedgeMediaRoutes(() => 'new', async () => [next], () => 1000);
+  assert.throws(() => routes.remember('new', [next.replace('tid=new', 'tid=other')]));
+  await assert.rejects(routes.media([next.replace('media.example', 'other.example')]));
+});

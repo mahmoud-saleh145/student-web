@@ -21,6 +21,12 @@ const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').repl
 const page = stripComments(read('./[id]/page.tsx'));
 const drm = stripComments(read('../../components/protection/DrmVideo.tsx'));
 
+it('negotiates the delivery path at ticket issuance without a web lecture allowlist', () => {
+  assert.doesNotMatch(page, /NEXT_PUBLIC_REDGE_VIDEO_IDS/);
+  assert.match(page, /requestTicket\(\{ platform, delivery: 'auto' \}\)/);
+  assert.match(page, /if \(ticket\.drm\.licenseTransport !== 'redge-proxy'\) return ticket;/);
+});
+
 function between(src: string, start: string, end: string): string {
   const a = src.indexOf(start);
   assert.ok(a >= 0, `missing: ${start}`);
@@ -50,7 +56,7 @@ describe('renewal never remounts the player', () => {
   it("DrmVideo's player effect still depends on exactly the same values", () => {
     assert.match(
       drm,
-      /\}, \[manifestUrl, drm\.scheme, drm\.licenseUrl, drm\.certificateUrl, captionsEnabled, captions, mark, markMediaState\]\);/,
+      /\}, \[manifestUrl, drm\.scheme, drm\.licenseUrl, drm\.certificateUrl, drm\.redgeVideoId, captionsEnabled, captions, mark, markMediaState\]\);/,
     );
   });
 
@@ -103,8 +109,8 @@ describe('review fixes are wired', () => {
   });
 
   it('the mode is latched once a ticket exists', () => {
-    assert.match(page, /if \(ticket && latchedSessionMode === null\) setLatchedSessionMode\(computedSessionMode\);/);
-    assert.match(page, /const sessionMode = latchedSessionMode \?\? computedSessionMode;/);
+    assert.match(page, /if \(ticket && latchedSessionMode === null\) \{\s*setLatchedSessionMode\(computedSessionMode \|\| ticket\.drm\.licenseTransport === 'redge-proxy'\);/);
+    assert.match(page, /const sessionMode = redge \|\| \(latchedSessionMode \?\? computedSessionMode\);/);
   });
 
   it('a session is bound to the lesson it was created for (refs, not effect deps)', () => {
@@ -146,4 +152,15 @@ describe('follow-up fixes are wired (M1, M2, L1)', () => {
     assert.match(page, /event\.persisted && session\.wasUnloaded && sessionRef\.current === session/);
     assert.doesNotMatch(page, /event\.persisted && session\.isStopped/);
   });
+});
+
+it('keeps the initial Redge ticket live when switching from legacy cleanup to the session hook', () => {
+  const cleanup = between(page, 'if (sessionMode) return;', 'const onCopy');
+  assert.match(cleanup, /if \(ticketRef\.current\?\.drm\.licenseTransport === 'redge-proxy'\) return;[\s\S]*api\.delete/);
+});
+
+it('keeps the Redge player entry routes independent of ticket identifiers', () => {
+  assert.match(page, /const redgeEntryRoutes = redge \? redgeProxyRoutes\('active', videoId\) : undefined/);
+  assert.match(page, /manifestUrl=\{redgeEntryRoutes\?\.manifest \?\? ticket\.manifestUrl\}/);
+  assert.match(page, /licenseUrl: redgeEntryRoutes\?\.license \?\? ticket\.drm\.licenseUrl/);
 });

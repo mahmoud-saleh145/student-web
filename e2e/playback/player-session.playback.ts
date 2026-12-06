@@ -61,12 +61,21 @@ async function serve(
     terminateOnBeat?: number;
     terminateReason?: string;
     /** Answer that heartbeat with an HTTP error, as the proxy would relay it. */
-    errorOnBeat?: { beat: number; status: number; code: string };
+    errorOnBeat?: { beat: number; status: number; code: string; when?: () => boolean };
+    redgeManifest?: string;
   } = {},
 ) {
   const calls: Call[] = [];
   let issued = 0;
   let beats = 0;
+  let resumePosition = 0;
+  const videoId = options.redgeManifest ? 'sintel-fixture' : VIDEO_ID;
+  const grant = (n: number) => {
+    const ticket = ticketFor(n);
+    return options.redgeManifest
+      ? { ...ticket, resumePositionSeconds: resumePosition, drm: { ...ticket.drm, licenseTransport: 'redge-proxy' } }
+      : ticket;
+  };
   await page.route('**/api/proxy/**', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -81,23 +90,43 @@ async function serve(
     const ok = (data: unknown) => route.fulfill({ status: 200, contentType: 'application/json', json: { success: true, data } });
 
     if (path === 'auth/me') return ok({ ...USER, role: 'STUDENT', status: 'ACTIVE', avatarUrl: null });
-    if (path === `lessons/by-video/${VIDEO_ID}`) {
+    if (path === `lessons/by-video/${videoId}`) {
       return ok({
         id: 'lesson-e2e',
         courseId: 'course-e2e',
         title: 'Sintel (public demo)',
-        video: { id: VIDEO_ID },
+        video: { id: videoId },
         progress: null,
         nextVideoId: null,
       });
     }
-    if (path === `playback/videos/${VIDEO_ID}/ticket`) return ok(ticketFor(issued++ === 0 ? 0 : 100 + issued));
-    if (path === `playback/videos/${VIDEO_ID}/allowance`) return ok({ used: 0, limit: 3, remaining: 3 });
+    if (path === `playback/videos/${videoId}/ticket`) return ok(grant(issued++ === 0 ? 0 : 100 + issued));
+    if (path === `playback/videos/${videoId}/allowance`) return ok({ used: 0, limit: 3, remaining: 3 });
+    const manifest = /^playback\/tickets\/(tk-\d+)\/dash\/sintel-fixture\/manifest\.mpd$/.exec(path);
+    if (options.redgeManifest && manifest) {
+      return ok({ manifest: options.redgeManifest.replace(/<BaseURL>([^<]+)<\/BaseURL>/g, (_, relative: string) => {
+        const signed = new URL(relative, MANIFEST);
+        signed.searchParams.set('tid', manifest[1]!);
+        signed.searchParams.set('sig', 'browser-test');
+        signed.searchParams.set('exp', String(Math.ceil(Date.now() / 1000) + 300));
+        return `<BaseURL>${signed.href.replaceAll('&', '&amp;')}</BaseURL>`;
+      }) });
+    }
+    if (options.redgeManifest && /^playback\/tickets\/tk-\d+\/widevine$/.test(path)) {
+      // The public demo keys are licensed only by the public demo endpoint.
+      const request = body as { payload?: string };
+      const response = await page.request.post(LICENSE, {
+        data: Buffer.from(request.payload ?? '', 'base64'),
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+      return response.ok() ? ok({ payload: (await response.body()).toString('base64') }) : route.fulfill({ status: 502 });
+    }
     const hb = /^playback\/tickets\/([^/]+)\/heartbeat$/.exec(path);
     if (hb) {
       beats += 1;
-      if (options.errorOnBeat?.beat === beats) {
-        const { status, code } = options.errorOnBeat;
+      const error = options.errorOnBeat;
+      if (error && (error.when ? beats >= error.beat && error.when() : beats === error.beat)) {
+        const { status, code } = error;
         return route.fulfill({
           status,
           contentType: 'application/json',
@@ -107,7 +136,8 @@ async function serve(
       if (options.terminateOnBeat === beats) {
         return ok({ ok: false, terminate: { reason: options.terminateReason ?? 'Session revoked' } });
       }
-      return ok({ ok: true, terminate: null, ticket: ticketFor(beats) });
+      resumePosition = Math.max(resumePosition, (body as { positionSeconds?: number })?.positionSeconds ?? 0);
+      return ok({ ok: true, terminate: null, ticket: grant(beats) });
     }
     if (path === 'progress') return ok({});
     if (/^playback\/tickets\//.test(path) && req.method() === 'DELETE') return ok({ ok: true });
@@ -281,10 +311,14 @@ test(`a second tab stops the first in a ${EXPECT} build`, async ({ context, base
 test(`a ticket-level 410 ends playback without signing out (client side) in a ${EXPECT} build`, async ({ page, context, baseURL }) => {
   test.skip(EXPECT !== 'session', 'heartbeats only run with the flag ON');
   await signIn(context, baseURL!);
-  const calls = await serve(page, { errorOnBeat: { beat: 1, status: 410, code: 'PLAYBACK_TICKET_EXPIRED' } });
+  let playbackStarted = false;
+  const calls = await serve(page, {
+    errorOnBeat: { beat: 1, status: 410, code: 'PLAYBACK_TICKET_EXPIRED', when: () => playbackStarted },
+  });
   await ensureWidevine(page);
   await page.goto(`/player/${VIDEO_ID}`);
   await startPlaying(page);
+  playbackStarted = true;
   await expect(page.getByText(/playback session expired/i)).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('video')).toHaveCount(0);
   // Still signed in: no logout, no redirect to sign-in, session cookies intact.
@@ -294,4 +328,47 @@ test(`a ticket-level 410 ends playback without signing out (client side) in a ${
   expect(names).toEqual(expect.arrayContaining(['edu_at', 'edu_rt']));
   // And no silent re-issue on a ticket the server does not know.
   expect(calls.filter((c) => /\/ticket$/.test(c.path)).length).toBe(1);
+});
+
+test('Redge-shaped DASH selects a rendition, preserves the watermark in fullscreen and resumes after refresh', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  await signIn(context, baseURL!);
+  const source = await page.request.get(MANIFEST);
+  expect(source.ok()).toBe(true);
+  const fixture = (await source.text()).replace(/<AdaptationSet\b[^>]*>[\s\S]*?<\/AdaptationSet>/g, (set) => {
+    if (/contentType="text"/.test(set)) return '';
+    if (/contentType="video"/.test(set) && !/avc1\./.test(set)) return '';
+    return set;
+  });
+  const calls = await serve(page, { redgeManifest: fixture });
+  await ensureWidevine(page);
+  await page.goto('/player/sintel-fixture');
+  await startPlaying(page);
+  const quality = page.getByLabel('Video quality');
+  await expect(quality).toBeVisible();
+  await quality.selectOption({ index: 1 });
+  const chosen = await quality.inputValue();
+  expect(chosen).toMatch(/^\d+$/);
+  await expect.poll(() => page.locator('video').evaluate((video) => (video as HTMLVideoElement).videoHeight)).toBe(Number(chosen));
+
+  await page.getByRole('button', { name: 'Toggle fullscreen' }).click();
+  await expect.poll(() => page.evaluate(() =>
+    document.fullscreenElement?.textContent?.includes('E2E Student') ?? false)).toBe(true);
+  await page.getByRole('button', { name: 'Toggle fullscreen' }).click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement)).toBeNull();
+
+  await page.getByLabel('Playback speed').selectOption('1.25');
+  await page.locator('video').evaluate((element) => { (element as HTMLVideoElement).currentTime = 36; });
+  await expect.poll(() => calls.some(({ path, body }) =>
+    path.endsWith('/heartbeat') && ((body as { positionSeconds?: number })?.positionSeconds ?? 0) >= 36)).toBe(true);
+  await expect.poll(() => page.locator('video').evaluate((video) => (video as HTMLVideoElement).playbackRate)).toBe(1.25);
+  const licenseRequests = calls.filter(({ path }) => path.endsWith('/widevine')).length;
+  expect(licenseRequests).toBeGreaterThan(0);
+  await expect(quality).toHaveValue(chosen);
+  expect(calls.filter(({ path }) => path.endsWith('/widevine'))).toHaveLength(licenseRequests);
+
+  await page.reload();
+  await startPlaying(page);
+  expect(await currentTime(page)).toBeGreaterThanOrEqual(35);
+  await expect(page.getByLabel('Playback speed')).toHaveValue('1.25');
 });
