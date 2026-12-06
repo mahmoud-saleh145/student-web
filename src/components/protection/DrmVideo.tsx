@@ -41,6 +41,7 @@ import {
   type TraceEntry,
 } from '@/lib/drm-diagnostics';
 import { needsSafariOnMac } from '@/lib/playback-platform';
+import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
  * Shown instead of the generic "not permitted" when a Mac fails key-system
@@ -384,6 +385,37 @@ export default function DrmVideo({
         });
         let lastRenewal = -Infinity;
         let renewing: Promise<void> | undefined;
+        const tracing = redgeVideoId === REDGE_DIAGNOSTIC_VIDEO && REDGE_DIAGNOSTIC_ACTIVE() &&
+          new URLSearchParams(window.location.search).get('redgeTrace') === '1';
+        let traceEvents = 0;
+        function trace(event: string, metadata: Record<string, string | number | null | undefined> = {}) {
+          if (tracing && !disposed && traceEvents < 24) {
+            traceEvents += 1;
+            mark(event);
+            console.info('redge_pilot_browser', { event, ...metadata });
+          }
+        }
+        if (tracing) {
+          const recordCdmUpdate = () => trace('RD_CDM_UPDATE');
+          player.addEventListener('drmsessionupdate', recordCdmUpdate);
+          player.addEventListener('keystatuschanged', () => {
+            const statuses = Object.values(player.getKeyStatuses());
+            trace('RD_KEY_STATUS', {
+              usable: statuses.filter((status) => status === 'usable').length,
+              expired: statuses.filter((status) => status === 'expired').length,
+              restricted: statuses.filter((status) => status === 'output-restricted').length,
+            });
+          });
+          player.addEventListener('error', (event) => {
+            const detail = (event as CustomEvent<{ code?: number; category?: number; severity?: number }>).detail;
+            trace('RD_DRM_ERROR', {
+              code: detail?.code ?? null,
+              category: detail?.category ?? null,
+              severity: detail?.severity ?? null,
+              ...redgeResponseMetadata(licenceHttpStatusFromError(detail) ?? undefined),
+            });
+          });
+        }
         engine.registerRequestFilter(async (type, request) => {
           if (type !== types.LICENSE && type !== types.SEGMENT && type !== types.MANIFEST) return;
           if (!currentTicket() && !renewing && Date.now() - lastRenewal >= 5000) {
@@ -406,11 +438,36 @@ export default function DrmVideo({
           request.body = new TextEncoder().encode(wrapRedgeChallenge(challenge, redgeVideoId)).buffer;
           request.headers['content-type'] = 'application/json';
           request.headers[WEB_REQUEST_HEADER] = '1';
+          if (tracing && REDGE_DIAGNOSTIC_ACTIVE() && typeof crypto.randomUUID === 'function') {
+            const traceId = crypto.randomUUID();
+            request.headers[REDGE_DIAGNOSTIC_HEADER] = traceId;
+            trace('RD_TRACE_SEND', {
+              traceId,
+              kind: challenge.byteLength < 50 ? 'certificate' : 'license',
+              bytes: redgeResponseMetadata(undefined, undefined, challenge.byteLength).bytes,
+            });
+          }
           request.retryParameters = { ...request.retryParameters, maxAttempts: 1 };
         });
         engine.registerResponseFilter((type, response) => {
           if (type === types.LICENSE || type === types.MANIFEST) {
-            response.data = unwrapRedgeResponse(response.data, type === types.LICENSE ? 'payload' : 'manifest');
+            const traceId = tracing && type === types.LICENSE
+              ? redgeDiagnosticId(response.headers[REDGE_DIAGNOSTIC_HEADER]) : undefined;
+            if (tracing && type === types.LICENSE) {
+              const kind = response.headers['x-redge-trace-kind'];
+              trace('RD_TRACE_RESPONSE', {
+                traceId,
+                kind: kind === 'certificate' || kind === 'license' ? kind : undefined,
+                ...redgeResponseMetadata(response.status, response.headers['content-type'], response.data.byteLength),
+              });
+            }
+            try {
+              response.data = unwrapRedgeResponse(response.data, type === types.LICENSE ? 'payload' : 'manifest');
+            } catch (error) {
+              if (type === types.LICENSE) trace('RD_TRACE_DECODE_FAILED', { traceId });
+              throw error;
+            }
+            if (type === types.LICENSE) trace('RD_TRACE_DECODE_OK', { traceId });
             if (type === types.LICENSE) mark('RD_DRM_RESPONSE');
             if (type === types.MANIFEST) {
               const urls = redgeManifestUrls(new TextDecoder().decode(response.data));

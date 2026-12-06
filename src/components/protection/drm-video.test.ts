@@ -510,7 +510,7 @@ describe('DrmVideo media-layer failure reporting (evidence-based classes)', () =
     // at the Shaka error listener, so the slice is exactly the else-branch.
     const anchor = code.indexOf('ne.registerRequestFilter((type) => {');
     assert.ok(anchor > -1, 'the Widevine observe-only licence filter must exist');
-    const widevineBranch = code.slice(anchor, code.indexOf("addEventListener('error'"));
+    const widevineBranch = code.slice(anchor, code.indexOf("addEventListener('error'", anchor));
     assert.match(
       widevineBranch,
       /player\.addEventListener\('drmsessionupdate', \(\) => mark\('LIC_OK'\)\)/,

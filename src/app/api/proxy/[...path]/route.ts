@@ -24,6 +24,7 @@ import {
   setSessionCookies,
 } from '@/lib/session-cookies';
 import { backendRequest, getAccessToken, getDeviceId, getRefreshToken } from '@/lib/session';
+import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId } from '@/lib/redge-diagnostic';
 import { hasWebRequestHeader } from '@/lib/web-request';
 import { contentLocale } from '@/lib/locale';
 import { setProfileCookie, type ProfileSnapshot } from '@/lib/session-cookies';
@@ -162,6 +163,20 @@ async function handleProxy(
     }
   }
 
+  const redgeBody = body as { videoId?: unknown; kind?: unknown } | undefined;
+  const traceKind = redgeBody?.kind === 'certificate' || redgeBody?.kind === 'license' ? redgeBody.kind : undefined;
+  const traceId = method === 'POST' && isRedgePlayback && pathStr.endsWith('/widevine') &&
+    redgeBody?.videoId === REDGE_DIAGNOSTIC_VIDEO && traceKind && REDGE_DIAGNOSTIC_ACTIVE()
+    ? redgeDiagnosticId(request.headers.get(REDGE_DIAGNOSTIC_HEADER)) : undefined;
+  const traceResponse = (response: NextResponse, upstreamStatus: number) => {
+    if (traceId && traceKind) {
+      response.headers.set(REDGE_DIAGNOSTIC_HEADER, traceId);
+      response.headers.set('x-redge-trace-kind', traceKind);
+      console.info('redge_pilot_transport', { traceId, kind: traceKind, upstreamStatus, status: response.status });
+    }
+    return response;
+  };
+
   // --- attempt 1 ------------------------------------------------------------
   try {
     const result = await backendRequest({
@@ -172,18 +187,19 @@ async function handleProxy(
       deviceId,
       locale,
       userAgent,
+      requestId: traceId,
     });
 
     const response = NextResponse.json({ success: true, data: result.data, meta: result.meta });
     if (isNewDevice) setDeviceIdCookie(response, deviceId);
     if (isRedgePlayback) response.headers.set('cache-control', 'private, no-store');
     syncProfileSnapshot(response, method, pathStr, result.data);
-    return response;
+    return traceResponse(response, result.status);
   } catch (e) {
     const apiErr = asApiError(e);
 
     if (apiErr.status !== 401) {
-      return jsonError(apiErr.status, apiErr.code, apiErr.message);
+      return traceResponse(jsonError(apiErr.status, apiErr.code, apiErr.message), apiErr.status);
     }
 
     // A 401 about a playback ticket, not about the session: relay it without

@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { allowRedgeLicenseRecovery, redgeProxyRoutes, unwrapRedgeResponse, wrapRedgeChallenge } from './redge-transport.ts';
+import { redgeDiagnosticId, redgeResponseMetadata } from './redge-diagnostic.ts';
+
+test('Redge diagnostics retain only bounded response metadata and validated request IDs', () => {
+  const id = '12345678-1234-4123-8123-123456789abc';
+  assert.equal(redgeDiagnosticId(id), id);
+  assert.equal(redgeDiagnosticId('https://secret.example/?token=secret'), undefined);
+  assert.deepEqual(redgeResponseMetadata(200, 'application/json; charset=utf-8', 512), {
+    status: 200, contentType: 'json', bytes: 512,
+  });
+  assert.deepEqual(redgeResponseMetadata(undefined, 'secret-format; token=secret', -1), {
+    status: null, contentType: 'other', bytes: null,
+  });
+});
 
 test('license expiry recovery requires a live grant and cannot loop across quick rotations', () => {
   const now = 40_000;
@@ -39,6 +52,33 @@ test('Redge only unwraps successful envelopes', () => {
     encode({ success: true, data: { manifest: '<MPD/>' } }), 'manifest',
   )), '<MPD/>');
   assert.throws(() => unwrapRedgeResponse(encode({ success: false }), 'payload'));
+});
+
+test('decodes certificate and content-license JSON responses from byte views', () => {
+  const fixtures = [
+    { payload: 'AP8=', bytes: [0, 255] },
+    { payload: 'AQJ/gP8=', bytes: [1, 2, 127, 128, 255] },
+  ];
+  for (const { payload, bytes } of fixtures) {
+    const json = new TextEncoder().encode(JSON.stringify({ success: true, data: { payload } }));
+    const received = new Uint8Array(json.length + 2).fill(255);
+    received.set(json, 1);
+    const view = new DataView(received.buffer, 1, json.length);
+    assert.deepEqual(Array.from(new Uint8Array(unwrapRedgeResponse(view, 'payload'))), bytes);
+  }
+});
+
+test('refuses empty, malformed, and wrong-shape HTTP 200 response bodies', () => {
+  for (const body of [
+    '',
+    '<html>Unexpected gateway response</html>',
+    '{"success":true,"data":{}}',
+    '{"success":true,"data":{"payload":""}}',
+    '{"success":true,"data":{"payload":"!invalid!"}}',
+    '{"success":true,"payload":"AP8="}',
+  ]) {
+    assert.throws(() => unwrapRedgeResponse(new TextEncoder().encode(body), 'payload'));
+  }
 });
 
 test('coalesces media refresh after a short-lived ticket rotates without changing the media object', async () => {
