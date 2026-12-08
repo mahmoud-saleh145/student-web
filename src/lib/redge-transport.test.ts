@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { allowRedgeLicenseRecovery, redgeProxyRoutes, unwrapRedgeResponse, wrapRedgeChallenge } from './redge-transport.ts';
-import { redgeDiagnosticId, redgeResponseMetadata } from './redge-diagnostic.ts';
+import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from './redge-diagnostic.ts';
+
+test('production diagnostic targets the legacy preview and expires automatically', () => {
+  assert.equal(REDGE_DIAGNOSTIC_VIDEO, 'cmv1inl46000beh01a2xe4ele');
+  assert.equal(REDGE_DIAGNOSTIC_ACTIVE(Date.parse('2026-12-10T23:59:59Z')), true);
+  assert.equal(REDGE_DIAGNOSTIC_ACTIVE(Date.parse('2026-12-11T00:00:00Z')), false);
+});
+
+test('Redge HTTP diagnostics report only status and request type for direct and wrapped failures', () => {
+  const error = { code: 1001, data: ['private URI', 403, 'private body', { authorization: 'secret' }, 1] };
+  assert.deepEqual(redgeHttpFailure(error), { status: 403, requestType: 1 });
+  assert.deepEqual(redgeHttpFailure({ code: 6007, data: [error] }), { status: 403, requestType: 1 });
+  assert.deepEqual(redgeHttpFailure({ code: 1001, data: ['', 999, '', {}, 'license'] }), { status: null, requestType: null });
+});
 
 test('Redge diagnostics retain only bounded response metadata and validated request IDs', () => {
   const id = '12345678-1234-4123-8123-123456789abc';

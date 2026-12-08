@@ -41,7 +41,7 @@ import {
   type TraceEntry,
 } from '@/lib/drm-diagnostics';
 import { needsSafariOnMac } from '@/lib/playback-platform';
-import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeResponseMetadata } from '@/lib/redge-diagnostic';
+import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
  * Shown instead of the generic "not permitted" when a Mac fails key-system
@@ -412,7 +412,7 @@ export default function DrmVideo({
               code: detail?.code ?? null,
               category: detail?.category ?? null,
               severity: detail?.severity ?? null,
-              ...redgeResponseMetadata(licenceHttpStatusFromError(detail) ?? undefined),
+              ...redgeHttpFailure(detail),
             });
           });
         }
