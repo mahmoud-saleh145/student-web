@@ -130,7 +130,10 @@ async function handleProxy(
   const url = new URL(request.url);
   const queryString = url.searchParams.toString();
   const isRedgePlayback = /^playback\/tickets\/[\w-]+\/(?:widevine|dash\/[\w-]+\/manifest\.mpd)$/.test(pathStr);
-  const userAgent = method === 'POST' && /^playback\/videos\/[\w-]+\/ticket$/.test(pathStr)
+  const playbackTicketRequest = method === 'POST' && /^playback\/videos\/[\w-]+\/ticket$/.test(pathStr);
+  const redgeLessonRequest = process.env.NEXT_PUBLIC_REDGE_WIDEVINE === 'true' && method === 'GET' &&
+    /^lessons\/(?:by-video\/)?[\w-]+$/.test(pathStr);
+  const userAgent = playbackTicketRequest || redgeLessonRequest
     ? request.headers.get('user-agent')?.slice(0, 512)
     : undefined;
   const backendPath = queryString ? `${pathStr}?${queryString}` : pathStr;
