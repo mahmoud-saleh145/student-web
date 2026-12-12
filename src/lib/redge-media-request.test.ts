@@ -89,7 +89,7 @@ test('Shaka sends current Redge URLs on retries, quality changes, and seeks', { 
           release();
         }
         await inFlight;
-        return deny(url.pathname.endsWith('audio.mp4') ? 'expired' : 'ticket_revoked');
+        return deny(url.pathname.endsWith('audio.mp4') ? 'expired' : 'ticket_unverifiable');
       }
       return ok();
     };
@@ -109,14 +109,14 @@ test('Shaka sends current Redge URLs on retries, quality changes, and seeks', { 
 
     handle = async () => {
       current = 'next';
-      return deny('sig');
+      return deny('bad_signature');
     };
     await assert.rejects(request('audio.mp4', 'bytes=510-511').promise);
     assert.equal(requests.splice(0).length, 1);
 
     handle = async () => {
       current = null;
-      return deny('ticket_revoked');
+      return deny('ticket_unverifiable');
     };
     await assert.rejects(request('audio.mp4', 'bytes=520-521').promise);
     assert.equal(requests.splice(0).length, 1);
@@ -139,7 +139,7 @@ test('Shaka sends current Redge URLs on retries, quality changes, and seeks', { 
     handle = async () => {
       entered();
       await finishing;
-      return deny('ticket_revoked');
+      return deny('ticket_unverifiable');
     };
     const canceled = request('video-720.mp4', 'bytes=536-537');
     const canceledResult = assert.rejects(canceled.promise);

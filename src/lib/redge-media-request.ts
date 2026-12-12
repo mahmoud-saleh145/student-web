@@ -48,8 +48,9 @@ export function registerRedgeMedia(
         if (cancellation.signal.aborted || !successor || successor === first.ticket ||
             !(error instanceof shaka.util.Error) || error.code !== shaka.util.Error.Code.BAD_HTTP_STATUS ||
             error.data[1] !== 403) throw error;
+        // The DASH gateway uses 403 ticket_unverifiable for a proven non-live grant.
         const reason = error.data[3]?.['x-deny-reason'];
-        if (reason !== 'expired' && reason !== 'ticket_revoked') throw error;
+        if (reason !== 'expired' && reason !== 'ticket_unverifiable') throw error;
         // Only retry when the previous signed URL has a distinct live successor.
         // The gateway still verifies that successor on the replayed byte range.
         return (await send(object)).response;
