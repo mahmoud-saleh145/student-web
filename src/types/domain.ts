@@ -665,6 +665,7 @@ export interface LibraryDocumentTicket {
   mimeType: string | null;
   pageCount: number | null;
   expiresAt: string;
+  showBrandWatermark?: boolean;
   watermark: WatermarkPayload;
 }
 

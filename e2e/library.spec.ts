@@ -464,6 +464,37 @@ test.describe('reader', () => {
     expect(hits.every((hit) => hit.includes('/media/doc.pdf?exp=9999999999&sig=test'))).toBe(true);
   });
 
+  test('uses the latest branded watermark setting on reopen and still draws the reader identity', async ({ page }) => {
+    const backend = newBackend(STUDENT_GENERAL, {
+      open: (partId, call) => ({ ...ticket(partId, STUDENT_GENERAL), showBrandWatermark: call > 1 }),
+    });
+    await page.addInitScript(() => {
+      const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+      CanvasRenderingContext2D.prototype.drawImage = function (
+        this: CanvasRenderingContext2D,
+        ...args: Parameters<CanvasRenderingContext2D['drawImage']>
+      ) {
+        if (args[0] instanceof HTMLImageElement && args[0].src.includes('pdf-watermark')) {
+          this.canvas.dataset.brandWatermark = 'drawn';
+        }
+        Reflect.apply(drawImage, this, args);
+      } as typeof drawImage;
+    });
+    await open(page, backend, STUDENT_GENERAL, '/library/reader/p-1');
+
+    const canvas = page.locator('[data-protected] canvas');
+    await expect(canvas).toHaveCount(1);
+    await expect(canvas).not.toHaveAttribute('data-brand-watermark', 'drawn');
+    expect(await canvas.evaluate((el: HTMLCanvasElement) => {
+      const pixels = el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data;
+      return pixels.some((value, index) => index % 4 !== 3 && value < 235);
+    })).toBe(true);
+
+    await page.reload();
+    await expect(canvas).toHaveAttribute('data-brand-watermark', 'drawn');
+    expect(backend.calls.filter((call) => call.path === 'library/parts/p-1/open')).toHaveLength(2);
+  });
+
   test('an expired or refused ticket asks the server for a new one — it never reuses or edits the URL', async ({ page }) => {
     const backend = newBackend(STUDENT_GENERAL, {
       open: (partId, call) =>
