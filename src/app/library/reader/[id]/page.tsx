@@ -41,15 +41,15 @@ function LibraryReader() {
   const { t } = useTranslation();
   const router = useRouter();
   const open = useOpenDocument();
-  const requested = React.useRef(false);
+  const requested = React.useRef<string | null>(null);
   const [reopens, setReopens] = React.useState(0);
   // Quiet retries already spent on this visit. A ref, not state: it must not
   // re-render, and it must survive the reader remounting ProtectedPdf.
   const autoRetries = React.useRef(0);
 
   React.useEffect(() => {
-    if (!partId || requested.current) return;
-    requested.current = true;
+    if (!partId || requested.current === partId) return;
+    requested.current = partId;
     open.mutate(partId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [partId]);
@@ -105,6 +105,7 @@ function LibraryReader() {
           url={ticket.url}
           watermark={ticket.watermark.primary}
           secondary={ticket.watermark.secondary}
+          showBrandWatermark={ticket.showBrandWatermark !== false}
           onReopen={reopen}
           onFailure={onLoadFailure}
           describeFailure={(failure) => readerLoadFailure({ failure, preview, reopens })}

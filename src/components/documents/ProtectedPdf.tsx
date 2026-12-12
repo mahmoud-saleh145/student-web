@@ -45,6 +45,7 @@ export function ProtectedPdf({
   url,
   watermark,
   secondary,
+  showBrandWatermark = true,
   onReopen,
   describeFailure,
   onFailure,
@@ -54,6 +55,7 @@ export function ProtectedPdf({
   watermark: string;
   /** The student's ID line from the same ticket (`watermark.secondary`). */
   secondary?: string;
+  showBrandWatermark?: boolean;
   /**
    * Asks the server for a NEW ticket after this one failed to load — it
    * expired, or the media gate refused it (revoked, session or device no
@@ -105,7 +107,7 @@ export function ProtectedPdf({
         // Requested first so it downloads beside the document. It never
         // rejects: an image that cannot load resolves to null, and the pages
         // are drawn without it - see lib/pdf-watermark.ts.
-        const watermarkImage = loadWatermarkImage(pdfWatermark.src);
+        const watermarkImage = showBrandWatermark ? loadWatermarkImage(pdfWatermark.src) : null;
         const identity = identityWatermarkText(watermark, secondary);
 
         // The legacy build and its matching worker: both halves must come from
@@ -192,7 +194,7 @@ export function ProtectedPdf({
       void loadingTask?.destroy();
       releaseCanvases(host);
     };
-  }, [url, watermark, secondary]);
+  }, [url, watermark, secondary, showBrandWatermark]);
 
   const described = failure && describeFailure ? describeFailure(failure) : null;
 
