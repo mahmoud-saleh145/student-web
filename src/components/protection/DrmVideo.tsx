@@ -41,6 +41,7 @@ import {
   type TraceEntry,
 } from '@/lib/drm-diagnostics';
 import { needsSafariOnMac } from '@/lib/playback-platform';
+import { registerRedgeMedia } from '@/lib/redge-media-request';
 import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
@@ -370,9 +371,8 @@ export default function DrmVideo({
         const engine = player.getNetworkingEngine();
         if (!engine) throw new Error('Protected playback unavailable');
         const types = shaka.net.NetworkingEngine.RequestType;
-        const currentTicket = () => currentRedgeGrant()?.ticketId ?? null;
+        const currentTicket = () => disposed ? null : currentRedgeGrant()?.ticketId ?? null;
         const manifestRequests = new AbortController();
-        abortRedge = () => manifestRequests.abort();
         const routes = new RedgeMediaRoutes(currentTicket, async (ticketId) => {
           const response = await fetch(redgeProxyRoutes(ticketId, redgeVideoId).manifest, {
             cache: 'no-store',
@@ -383,6 +383,11 @@ export default function DrmVideo({
           if (!response.ok) throw new Error('Playback manifest unavailable');
           return redgeManifestUrls(new TextDecoder().decode(unwrapRedgeResponse(await response.arrayBuffer(), 'manifest')));
         });
+        const media = registerRedgeMedia(shaka, routes, currentTicket);
+        abortRedge = () => {
+          manifestRequests.abort();
+          media.unregister();
+        };
         let lastRenewal = -Infinity;
         let renewing: Promise<void> | undefined;
         const tracing = redgeVideoId === REDGE_DIAGNOSTIC_VIDEO && REDGE_DIAGNOSTIC_ACTIVE() &&
@@ -426,7 +431,7 @@ export default function DrmVideo({
           const ticketId = currentTicket();
           if (!ticketId || disposed) throw new Error('Playback ticket unavailable');
           if (type === types.SEGMENT) {
-            request.uris = await routes.media(request.uris);
+            request.uris = request.uris.map(media.uri);
             return;
           }
           const target = redgeProxyRoutes(ticketId, redgeVideoId);
