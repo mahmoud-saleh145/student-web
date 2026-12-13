@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  createSegmentRecovery,
+  isTransientSegmentFailure,
+  SEGMENT_RECOVERY_LIMIT,
+  SEGMENT_RECOVERY_WINDOW_MS,
+} from './redge-segment-recovery.ts';
+
+// Shaka 4.11.7 layouts (lib/net/http_plugin_utils.js, http_fetch_plugin.js):
+//   BAD_HTTP_STATUS 1001: [uri, status, responseText, headers, requestType, responseURI]
+//   HTTP_ERROR      1002: [uri, error, requestType]
+//   TIMEOUT         1003: [uri, requestType]
+// Category NETWORK = 1; RequestType MANIFEST = 0, SEGMENT = 1, LICENSE = 2.
+const badStatus = (status: number, requestType = 1) =>
+  ({ category: 1, code: 1001, data: ['redge-media-1://object/x', status, '', {}, requestType, ''] });
+
+test('a gateway 503 on a media segment is transient (the production failure)', () => {
+  assert.equal(isTransientSegmentFailure(badStatus(503)), true);
+});
+
+test('other temporary segment answers are transient', () => {
+  for (const status of [429, 500, 502, 504]) assert.equal(isTransientSegmentFailure(badStatus(status)), true, String(status));
+  assert.equal(isTransientSegmentFailure({ category: 1, code: 1002, data: ['u', new Error('net'), 1] }), true);
+  assert.equal(isTransientSegmentFailure({ category: 1, code: 1003, data: ['u', 1] }), true);
+});
+
+test('authorization refusals are never treated as transient', () => {
+  // 401/403 are the gateway's decisions (expired, revoked, bad signature,
+  // quality ceiling). They must stay fatal so a refused grant is not retried.
+  for (const status of [400, 401, 403, 404, 410, 416]) {
+    assert.equal(isTransientSegmentFailure(badStatus(status)), false, String(status));
+  }
+});
+
+test('manifest and licence failures are out of scope', () => {
+  assert.equal(isTransientSegmentFailure(badStatus(503, 0)), false);
+  assert.equal(isTransientSegmentFailure(badStatus(503, 2)), false);
+  assert.equal(isTransientSegmentFailure({ category: 1, code: 1003, data: ['u', 2] }), false);
+  assert.equal(isTransientSegmentFailure({ category: 1, code: 1002, data: ['u', new Error('net'), 0] }), false);
+});
+
+test('non-network and malformed errors are not transient', () => {
+  assert.equal(isTransientSegmentFailure({ category: 6, code: 6007, data: [badStatus(503)] }), false);
+  assert.equal(isTransientSegmentFailure({ category: 3, code: 3016, data: [] }), false);
+  assert.equal(isTransientSegmentFailure({ category: 1, code: 1001 }), false);
+  assert.equal(isTransientSegmentFailure(null), false);
+  assert.equal(isTransientSegmentFailure(undefined), false);
+});
+
+test('recovery is bounded per rolling window with growing delays', () => {
+  let now = 0;
+  const recovery = createSegmentRecovery(() => now);
+  assert.equal(SEGMENT_RECOVERY_LIMIT, 3);
+  assert.deepEqual([recovery.next(), recovery.next(), recovery.next()], [1, 2, 4]);
+  // A gateway that keeps failing ends in the normal reload message.
+  assert.equal(recovery.next(), null);
+  now += 10_000;
+  assert.equal(recovery.next(), null);
+});
+
+test('the budget refills only as old attempts leave the window', () => {
+  let now = 0;
+  const recovery = createSegmentRecovery(() => now);
+  recovery.next();
+  now = 20_000; recovery.next();
+  now = 40_000; recovery.next();
+  now = SEGMENT_RECOVERY_WINDOW_MS - 1;
+  assert.equal(recovery.next(), null);
+  now = SEGMENT_RECOVERY_WINDOW_MS;
+  // The first attempt has aged out; two remain in the window.
+  assert.equal(recovery.next(), 4);
+  assert.equal(recovery.next(), null);
+});
+
+test('an isolated failure much later gets the short delay again', () => {
+  let now = 0;
+  const recovery = createSegmentRecovery(() => now);
+  recovery.next();
+  now = 10 * 60_000;
+  assert.equal(recovery.next(), 1);
+});
+
+test('the player routes transient segment failures through the bounded recovery before any fatal message', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../components/protection/DrmVideo.tsx', import.meta.url), 'utf8');
+  const listener = source.indexOf("player.addEventListener('error', (event: unknown)");
+  assert.ok(listener > 0, 'player error listener not found');
+  const body = source.slice(listener);
+  const check = body.indexOf('isTransientSegmentFailure(detail)');
+  const fatal = body.indexOf('setFatal(');
+  assert.ok(check > 0 && fatal > check, 'transient check must come before setFatal');
+  const branch = body.slice(body.lastIndexOf('if (', check), fatal);
+  assert.match(branch, /redgeVideoId && redgeLoaded && isTransientSegmentFailure\(detail\)/);
+  assert.match(branch, /segmentRecovery\.next\(\)/);
+  assert.match(branch, /if \(!detail\?\.handled\) player\.retryStreaming\(delay\)/);
+  assert.match(source, /const segmentRecovery = createSegmentRecovery\(\);/);
+});

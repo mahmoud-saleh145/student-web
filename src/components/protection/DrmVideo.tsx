@@ -43,6 +43,7 @@ import {
 import { needsSafariOnMac } from '@/lib/playback-platform';
 import { registerRedgeMedia } from '@/lib/redge-media-request';
 import { createRedgeQaTrace, REDGE_QA_STORAGE_KEY } from '@/lib/redge-qa-trace';
+import { createSegmentRecovery, isTransientSegmentFailure } from '@/lib/redge-segment-recovery';
 import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
@@ -716,6 +717,9 @@ export default function DrmVideo({
 
       // --- lifecycle --------------------------------------------------------
       let redgeLoaded = false;
+      // Bounded restarts after a temporary gateway failure on a segment. See
+      // redge-segment-recovery.ts for why, and for what it does not relax.
+      const segmentRecovery = createSegmentRecovery();
       let restoringLicense = false;
       let lastLicenseRestore: { ticketId: string; startedAt: number } | null = null;
       const restoreExpiredLicense = async () => {
@@ -763,7 +767,9 @@ export default function DrmVideo({
       };
       player.addEventListener('error', (event: unknown) => {
         if (disposed) return;
-        const detail = (event as { detail?: { code?: number; message?: string; data?: unknown } }).detail;
+        const detail = (event as {
+          detail?: { code?: number; category?: number; message?: string; data?: unknown; handled?: boolean };
+        }).detail;
         const code = detail?.code ?? 0;
         if (qaTrace) {
           void qaTrace({ phase: code === shaka.util.Error.Code.EXPIRED ? 'cdm-expiry' : 'player-error',
@@ -779,6 +785,16 @@ export default function DrmVideo({
             restoringLicense = true;
             mark('RD_EXPIRY_RELOAD');
             void restoreExpiredLicense();
+            return;
+          }
+        }
+        if (redgeVideoId && redgeLoaded && isTransientSegmentFailure(detail)) {
+          const delay = segmentRecovery.next();
+          if (delay !== null) {
+            // Shaka either switched to another rendition already (handled) or
+            // stopped this stream; restart it instead of asking for a reload.
+            mark('RD_SEGMENT_RECOVERY');
+            if (!detail?.handled) player.retryStreaming(delay);
             return;
           }
         }
