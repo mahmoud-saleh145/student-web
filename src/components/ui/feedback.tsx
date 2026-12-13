@@ -669,7 +669,18 @@ export function FocusShell({
   const { t, language } = useTranslation();
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <header className="sticky top-0 z-40 border-b border-border bg-surface/92 backdrop-blur-md">
+      {/*
+        Opaque and with NO backdrop-filter, on purpose: this shell hosts the
+        protected video player. In Chrome and Edge on Windows, a sticky header
+        with `backdrop-filter` (backdrop-blur) drawn over a DRM video that is
+        partly scrolled above the viewport makes the browser composite the
+        video into the normal window surface, so ordinary screenshots (GDI,
+        DXGI, Windows.Graphics.Capture) show real lecture frames. Without the
+        backdrop filter the video stays on the protected overlay path and
+        captures stay black at every scroll offset. Guarded by
+        focus-shell-capture.test.ts.
+      */}
+      <header className="sticky top-0 z-40 border-b border-border bg-surface">
         <div className="mx-auto flex h-14 w-full max-w-[1400px] items-center gap-3 px-4 sm:px-6">
           <Link
             href={backHref}
