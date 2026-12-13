@@ -42,6 +42,7 @@ import {
 } from '@/lib/drm-diagnostics';
 import { needsSafariOnMac } from '@/lib/playback-platform';
 import { registerRedgeMedia } from '@/lib/redge-media-request';
+import { createRedgeQaTrace, REDGE_QA_STORAGE_KEY } from '@/lib/redge-qa-trace';
 import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
@@ -367,6 +368,15 @@ export default function DrmVideo({
         const ticket = redgeCallbacks.current.getRedgeTicket?.();
         return ticket && Date.parse(ticket.expiresAt) > Date.now() ? ticket : null;
       };
+      let qaEnabled = false;
+      try {
+        qaEnabled = Boolean(redgeVideoId && sessionStorage.getItem(REDGE_QA_STORAGE_KEY) === redgeVideoId);
+      } catch {
+        // The diagnostic is optional when session storage is unavailable.
+      }
+      const qaTrace = qaEnabled
+        ? createRedgeQaTrace((entry) => console.info('redge_qa_trace', entry))
+        : undefined;
       if (redgeVideoId) {
         const engine = player.getNetworkingEngine();
         if (!engine) throw new Error('Protected playback unavailable');
@@ -380,10 +390,11 @@ export default function DrmVideo({
             credentials: 'same-origin',
             signal: AbortSignal.any([manifestRequests.signal, AbortSignal.timeout(10_000)]),
           });
+          void qaTrace?.({ phase: 'manifest-refresh', ticket: ticketId, status: response.status });
           if (!response.ok) throw new Error('Playback manifest unavailable');
           return redgeManifestUrls(new TextDecoder().decode(unwrapRedgeResponse(await response.arrayBuffer(), 'manifest')));
         });
-        const media = registerRedgeMedia(shaka, routes, currentTicket);
+        const media = registerRedgeMedia(shaka, routes, currentTicket, qaTrace);
         abortRedge = () => {
           manifestRequests.abort();
           media.unregister();
@@ -440,6 +451,11 @@ export default function DrmVideo({
           if (!request.body) throw new Error('Invalid playback challenge');
           const challenge = request.body;
           mark(challenge.byteLength < 50 ? 'RD_CERT_REQ' : 'RD_LICENSE_REQ');
+          if (qaTrace) {
+            const grant = currentRedgeGrant();
+            void qaTrace({ phase: 'license-request', ticket: ticketId,
+              expiresInMs: grant ? Date.parse(grant.expiresAt) - Date.now() : undefined });
+          }
           request.body = new TextEncoder().encode(wrapRedgeChallenge(challenge, redgeVideoId)).buffer;
           request.headers['content-type'] = 'application/json';
           request.headers[WEB_REQUEST_HEADER] = '1';
@@ -456,6 +472,11 @@ export default function DrmVideo({
         });
         engine.registerResponseFilter((type, response) => {
           if (type === types.LICENSE || type === types.MANIFEST) {
+            if (qaTrace) {
+              const ticketId = /\/playback\/tickets\/([\w-]{1,64})\//.exec(response.originalUri ?? response.uri)?.[1];
+              void qaTrace({ phase: type === types.LICENSE ? 'license-response' : 'manifest',
+                ticket: ticketId, status: response.status });
+            }
             const traceId = tracing && type === types.LICENSE
               ? redgeDiagnosticId(response.headers[REDGE_DIAGNOSTIC_HEADER]) : undefined;
             if (tracing && type === types.LICENSE) {
@@ -684,6 +705,13 @@ export default function DrmVideo({
         // remain the evidence for those stages. Observe only - no payload or
         // configuration changes.
         player.addEventListener('drmsessionupdate', () => mark('LIC_OK'));
+        if (qaTrace) {
+          player.addEventListener('drmsessionupdate', () => {
+            const expiresAt = player.getExpiration();
+            void qaTrace({ phase: 'cdm-update', current: currentRedgeGrant()?.ticketId,
+              expiresInMs: Number.isFinite(expiresAt) ? expiresAt - Date.now() : undefined });
+          });
+        }
       }
 
       // --- lifecycle --------------------------------------------------------
@@ -720,7 +748,13 @@ export default function DrmVideo({
           }
           updateQualityOptions();
           if (playing) void video.play().catch(() => undefined);
-        } catch {
+          void qaTrace?.({ phase: 'reload-ok', current: currentRedgeGrant()?.ticketId });
+        } catch (error) {
+          if (qaTrace) {
+            const detail = error instanceof shaka.util.Error ? error : undefined;
+            void qaTrace({ phase: 'reload-error', current: currentRedgeGrant()?.ticketId,
+              code: detail?.code, ...redgeHttpFailure(detail) });
+          }
           if (!disposed) setFatal('Protected playback could not resume. Please reload the lesson.');
         } finally {
           restoringLicense = false;
@@ -731,6 +765,10 @@ export default function DrmVideo({
         if (disposed) return;
         const detail = (event as { detail?: { code?: number; message?: string; data?: unknown } }).detail;
         const code = detail?.code ?? 0;
+        if (qaTrace) {
+          void qaTrace({ phase: code === shaka.util.Error.Code.EXPIRED ? 'cdm-expiry' : 'player-error',
+            current: currentRedgeGrant()?.ticketId, code, ...redgeHttpFailure(detail) });
+        }
         if (restoringLicense) return;
         if (redgeVideoId && redgeLoaded && code === shaka.util.Error.Code.EXPIRED) {
           mark('RD_CDM_EXPIRED');

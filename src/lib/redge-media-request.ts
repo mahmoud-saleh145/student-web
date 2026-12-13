@@ -1,3 +1,4 @@
+import { redgeGatewayReason, type RedgeQaEvent } from './redge-qa-trace.ts';
 import type { RedgeMediaRoutes } from './redge-transport';
 
 let nextScheme = 0;
@@ -6,10 +7,12 @@ export function registerRedgeMedia(
   shaka: typeof import('shaka-player'),
   routes: RedgeMediaRoutes,
   currentTicket: () => string | null,
+  observe?: (event: RedgeQaEvent) => void,
 ) {
   const engine = shaka.net.NetworkingEngine;
   const scheme = 'redge-media-' + ++nextScheme;
   const prefix = scheme + '://object/';
+  let lastAcceptedTicket: string | undefined;
   const resolve = async (object: string) => {
     const before = currentTicket();
     const [url] = await routes.media([object]).catch((error: unknown) => {
@@ -30,30 +33,58 @@ export function registerRedgeMedia(
       const url = await resolve(object);
       cancellation.signal.throwIfAborted();
       if (!url) throw new Error('Playback media access unavailable');
-      const ticket = new URL(url).searchParams.get('tid');
+      const signed = new URL(url);
+      const ticket = signed.searchParams.get('tid');
       if (!ticket || currentTicket() !== ticket) throw new Error('Playback ticket changed');
       active = shaka.net.HttpFetchPlugin.parse(url, request, type, progress, headers, config);
-      return { ticket, response: active.promise };
+      return { ticket, expires: Number(signed.searchParams.get('exp')) * 1000, response: active.promise };
     };
     const work = async () => {
       if (type !== engine.RequestType.SEGMENT || !uri.startsWith(prefix)) {
         throw new Error('Invalid playback media request');
       }
       const object = decodeURIComponent(uri.slice(prefix.length));
+      const track = object.endsWith('/audio.mp4') ? 'audio'
+        : object.endsWith('/video-480.mp4') ? '480p'
+        : object.endsWith('/video-720.mp4') ? '720p' : undefined;
       const first = await send(object);
+      async function accepted(attempt: typeof first) {
+        const response = await attempt.response;
+        if (observe && lastAcceptedTicket !== attempt.ticket) {
+          lastAcceptedTicket = attempt.ticket;
+          observe({ phase: 'media-ok', ticket: attempt.ticket, status: response.status, track });
+        }
+        return response;
+      }
       try {
-        return await first.response;
+        return await accepted(first);
       } catch (error) {
         const successor = currentTicket();
+        const failure = error instanceof shaka.util.Error &&
+          error.code === shaka.util.Error.Code.BAD_HTTP_STATUS ? error.data : undefined;
+        const reason = redgeGatewayReason(failure?.[3]);
+        if (failure?.[1] === 403) {
+          observe?.({ phase: 'media-denied', ticket: first.ticket, current: successor ?? undefined,
+            status: 403, reason, expiresInMs: first.expires - Date.now(), track });
+        }
         if (cancellation.signal.aborted || !successor || successor === first.ticket ||
-            !(error instanceof shaka.util.Error) || error.code !== shaka.util.Error.Code.BAD_HTTP_STATUS ||
-            error.data[1] !== 403) throw error;
-        // The DASH gateway uses 403 ticket_unverifiable for a proven non-live grant.
-        const reason = error.data[3]?.['x-deny-reason'];
-        if (reason !== 'expired' && reason !== 'ticket_unverifiable') throw error;
-        // Only retry when the previous signed URL has a distinct live successor.
-        // The gateway still verifies that successor on the replayed byte range.
-        return (await send(object)).response;
+            failure?.[1] !== 403 || (reason !== 'expired' && reason !== 'ticket_unverifiable')) throw error;
+        // The gateway still verifies the successor on the replayed byte range.
+        observe?.({ phase: 'media-retry', ticket: first.ticket, current: successor, reason, track });
+        let retryTicket = successor;
+        try {
+          const attempt = await send(object);
+          retryTicket = attempt.ticket;
+          const response = await accepted(attempt);
+          observe?.({ phase: 'media-retry-ok', ticket: retryTicket, status: response.status, track });
+          return response;
+        } catch (retryError) {
+          const retry = retryError instanceof shaka.util.Error &&
+            retryError.code === shaka.util.Error.Code.BAD_HTTP_STATUS ? retryError.data : undefined;
+          observe?.({ phase: 'media-retry-error', ticket: retryTicket, status: retry?.[1],
+            reason: redgeGatewayReason(retry?.[3]), track });
+          throw retryError;
+        }
       }
     };
 

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { RedgeMediaRoutes } from './redge-transport.ts';
 import { registerRedgeMedia } from './redge-media-request.ts';
+import type { RedgeQaEvent } from './redge-qa-trace.ts';
 
 const origin = 'https://media.example/dash/video/generation';
 const tracks = ['audio.mp4', 'video-480.mp4', 'video-720.mp4'];
@@ -40,7 +41,8 @@ test('Shaka sends current Redge URLs on retries, quality changes, and seeks', { 
     return tracks.map((track) => signed(track, id));
   }, () => clock);
   routes.remember('initial', tracks.map((track) => signed(track, 'initial', 30)));
-  const transport = registerRedgeMedia(shaka, routes, () => current);
+  const observed: RedgeQaEvent[] = [];
+  const transport = registerRedgeMedia(shaka, routes, () => current, (event) => observed.push(event));
   const type = shaka.net.NetworkingEngine.RequestType.SEGMENT;
   engine.registerRequestFilter((requestType, request) => {
     if (requestType === type) request.uris = request.uris.map(transport.uri);
@@ -130,6 +132,17 @@ test('Shaka sends current Redge URLs on retries, quality changes, and seeks', { 
     };
     await assert.rejects(request('audio.mp4', 'bytes=535-536').promise);
     assert.deepEqual(requests.splice(0).map((entry) => entry.ticket), ['live', 'replacement']);
+
+    current = 'unexplained';
+    handle = async () => {
+      current = 'successor';
+      return new Response('', { status: 403 });
+    };
+    await assert.rejects(request('audio.mp4', 'bytes=535-536').promise);
+    assert.deepEqual(requests.splice(0).map((entry) => entry.ticket), ['unexplained']);
+    assert.ok(observed.some((entry) => entry.phase === 'media-denied' &&
+      entry.reason === 'missing' && entry.ticket === 'unexplained' && entry.current === 'successor'));
+    assert.equal(observed.filter((entry) => entry.phase === 'media-retry-ok' && entry.ticket === 'latest').length, 2);
 
     current = 'before-abort';
     let entered!: () => void;
