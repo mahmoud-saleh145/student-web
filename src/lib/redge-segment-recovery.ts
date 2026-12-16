@@ -74,3 +74,43 @@ export function createSegmentRecovery(
     },
   };
 }
+
+/**
+ * Expiry reload (CDM licence expired, the player reloads with the current
+ * grant). Production 2026-12-16: after four segment 503s the reload failed once
+ * and the student got "Protected playback could not resume". The reload was
+ * single-shot, although its manifest goes through the same API whose slowness
+ * produces those 503s, and the request filter may find no live grant for a
+ * moment while a heartbeat renews it.
+ *
+ * Only these are retried; every retry goes through the same request filter
+ * and is verified again by the API. Refusals (4xx), malformed responses and
+ * DRM failures stay fatal at once.
+ */
+export const REDGE_TICKET_UNAVAILABLE = 'Playback ticket unavailable';
+const REQUEST_FILTER_ERROR = 1006;
+const RESTORE_RETRY_DELAYS_MS = [1000, 2000] as const;
+
+const isTicketUnavailable = (value: unknown) =>
+  value instanceof Error && value.message === REDGE_TICKET_UNAVAILABLE;
+
+export function isTransientRestoreFailure(error: unknown): boolean {
+  if (isTicketUnavailable(error)) return true;
+  if (!error || typeof error !== 'object') return false;
+  const { category, code, data } = error as ShakaErrorLike;
+  if (category !== CATEGORY_NETWORK || !Array.isArray(data)) return false;
+  if (code === BAD_HTTP_STATUS) return typeof data[1] === 'number' && TEMPORARY_STATUS.has(data[1]);
+  if (code === HTTP_ERROR || code === TIMEOUT) return true;
+  if (code === REQUEST_FILTER_ERROR) return isTicketUnavailable(data[0]);
+  return false;
+}
+
+/** Delays (ms) before each retry of one expiry reload; null once spent. */
+export function createRestoreRetry() {
+  let attempt = 0;
+  return {
+    next(): number | null {
+      return RESTORE_RETRY_DELAYS_MS[attempt++] ?? null;
+    },
+  };
+}

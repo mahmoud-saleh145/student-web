@@ -43,7 +43,13 @@ import {
 import { needsSafariOnMac } from '@/lib/playback-platform';
 import { registerRedgeMedia } from '@/lib/redge-media-request';
 import { createRedgeQaTrace, REDGE_QA_STORAGE_KEY } from '@/lib/redge-qa-trace';
-import { createSegmentRecovery, isTransientSegmentFailure } from '@/lib/redge-segment-recovery';
+import {
+  createRestoreRetry,
+  createSegmentRecovery,
+  isTransientRestoreFailure,
+  isTransientSegmentFailure,
+  REDGE_TICKET_UNAVAILABLE,
+} from '@/lib/redge-segment-recovery';
 import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_HEADER, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from '@/lib/redge-diagnostic';
 
 /**
@@ -725,18 +731,38 @@ export default function DrmVideo({
       const restoreExpiredLicense = async () => {
         if (!video) return;
         setQualityBusy(true);
+        // Read once: a failed load leaves the element empty, so a retry must
+        // not take its position or state from it.
+        const position = video.currentTime;
+        const speed = usePlayerStore.getState().rate;
+        const playing = !video.paused;
+        const selected = player.getVariantTracks().find((track) => track.active);
+        const automatic = player.getConfiguration().abr.enabled;
+        // A temporary failure (API 5xx/timeout on the manifest, or no live
+        // grant for a moment while a heartbeat renews it) is retried a bounded
+        // number of times. Every attempt goes through the same request filter
+        // and is verified again by the API; refusals stay fatal at once.
+        const restoreRetry = createRestoreRetry();
         try {
-          const position = video.currentTime;
-          const speed = usePlayerStore.getState().rate;
-          const playing = !video.paused;
-          const selected = player.getVariantTracks().find((track) => track.active);
-          const automatic = player.getConfiguration().abr.enabled;
-          await player.load(manifestUrl, position);
-          if (disposed) return;
-          if (!currentRedgeGrant()) {
-            video.pause();
-            await player.unload();
-            throw new Error('Playback ticket unavailable');
+          for (;;) {
+            try {
+              await player.load(manifestUrl, position);
+              if (disposed) return;
+              if (!currentRedgeGrant()) {
+                video.pause();
+                await player.unload();
+                throw new Error(REDGE_TICKET_UNAVAILABLE);
+              }
+              break;
+            } catch (error) {
+              if (disposed) return;
+              const delay = isTransientRestoreFailure(error) ? restoreRetry.next() : null;
+              if (delay === null) throw error;
+              mark('RD_EXPIRY_RETRY');
+              await new Promise((resolve) => window.setTimeout(resolve, delay));
+              if (disposed) return;
+              continue;
+            }
           }
           setProtectedPlaybackRate(player, video, speed);
           if (!automatic && selected) {
@@ -775,6 +801,18 @@ export default function DrmVideo({
           void qaTrace({ phase: code === shaka.util.Error.Code.EXPIRED ? 'cdm-expiry' : 'player-error',
             current: currentRedgeGrant()?.ticketId, code, ...redgeHttpFailure(detail) });
         }
+        if (redgeVideoId && redgeLoaded && isTransientSegmentFailure(detail)) {
+          const delay = segmentRecovery.next();
+          if (delay !== null) {
+            // Shaka either switched to another rendition already (handled) or
+            // stopped this stream; restart it instead of asking for a reload.
+            // Also during an expiry reload: the reload's outcome cannot restart
+            // a stream Shaka stopped after it started.
+            mark('RD_SEGMENT_RECOVERY');
+            if (!detail?.handled) player.retryStreaming(delay);
+            return;
+          }
+        }
         if (restoringLicense) return;
         if (redgeVideoId && redgeLoaded && code === shaka.util.Error.Code.EXPIRED) {
           mark('RD_CDM_EXPIRED');
@@ -785,16 +823,6 @@ export default function DrmVideo({
             restoringLicense = true;
             mark('RD_EXPIRY_RELOAD');
             void restoreExpiredLicense();
-            return;
-          }
-        }
-        if (redgeVideoId && redgeLoaded && isTransientSegmentFailure(detail)) {
-          const delay = segmentRecovery.next();
-          if (delay !== null) {
-            // Shaka either switched to another rendition already (handled) or
-            // stopped this stream; restart it instead of asking for a reload.
-            mark('RD_SEGMENT_RECOVERY');
-            if (!detail?.handled) player.retryStreaming(delay);
             return;
           }
         }

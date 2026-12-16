@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  createRestoreRetry,
   createSegmentRecovery,
+  isTransientRestoreFailure,
+  REDGE_TICKET_UNAVAILABLE,
   isTransientSegmentFailure,
   SEGMENT_RECOVERY_LIMIT,
   SEGMENT_RECOVERY_WINDOW_MS,
@@ -95,4 +98,37 @@ test('the player routes transient segment failures through the bounded recovery 
   assert.match(branch, /segmentRecovery\.next\(\)/);
   assert.match(branch, /if \(!detail\?\.handled\) player\.retryStreaming\(delay\)/);
   assert.match(source, /const segmentRecovery = createSegmentRecovery\(\);/);
+});
+
+// --- Expiry-reload retry (incident: "Protected playback could not resume") ---
+// Category NETWORK = 1; REQUEST_FILTER_ERROR = 1006 with data [thrownError].
+
+test('a temporary failure of the expiry reload is retried, not fatal', () => {
+  // The reload's manifest goes through the same API whose slowness produced
+  // the segment 503s just before the incident.
+  assert.equal(isTransientRestoreFailure(badStatus(503, 0)), true);
+  assert.equal(isTransientRestoreFailure(badStatus(504, 0)), true);
+  assert.equal(isTransientRestoreFailure({ category: 1, code: 1003, data: ['u', 0] }), true);
+  assert.equal(isTransientRestoreFailure({ category: 1, code: 1002, data: ['u', new Error('net'), 0] }), true);
+  // The request filter found no live grant yet (renewal still in flight or
+  // throttled): the filter stays the gate on every retry.
+  assert.equal(isTransientRestoreFailure(
+    { category: 1, code: 1006, data: [new Error(REDGE_TICKET_UNAVAILABLE)] }), true);
+  assert.equal(isTransientRestoreFailure(new Error(REDGE_TICKET_UNAVAILABLE)), true);
+});
+
+test('a refused or malformed expiry reload stays fatal', () => {
+  for (const status of [400, 401, 403, 404]) {
+    assert.equal(isTransientRestoreFailure(badStatus(status, 0)), false, String(status));
+  }
+  assert.equal(isTransientRestoreFailure(
+    { category: 1, code: 1006, data: [new Error('Invalid playback route')] }), false);
+  assert.equal(isTransientRestoreFailure(new Error('Playback manifest has no ticket')), false);
+  assert.equal(isTransientRestoreFailure({ category: 6, code: 6007, data: [] }), false);
+  assert.equal(isTransientRestoreFailure(null), false);
+});
+
+test('the expiry reload is retried at most twice, with growing delays', () => {
+  const retry = createRestoreRetry();
+  assert.deepEqual([retry.next(), retry.next(), retry.next(), retry.next()], [1000, 2000, null, null]);
 });
