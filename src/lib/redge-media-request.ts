@@ -8,6 +8,8 @@ export function registerRedgeMedia(
   routes: RedgeMediaRoutes,
   currentTicket: () => string | null,
   observe?: (event: RedgeQaEvent) => void,
+  /** Awaited before each send looks up the live grant (the player's paused hold). */
+  beforeSend?: () => Promise<void>,
 ) {
   const engine = shaka.net.NetworkingEngine;
   const scheme = 'redge-media-' + ++nextScheme;
@@ -29,6 +31,8 @@ export function registerRedgeMedia(
     let active: shaka.extern.IAbortableOperation<shaka.extern.Response> | undefined;
     const cancellation = new AbortController();
     const send = async (object: string) => {
+      cancellation.signal.throwIfAborted();
+      await beforeSend?.();
       cancellation.signal.throwIfAborted();
       const url = await resolve(object);
       cancellation.signal.throwIfAborted();

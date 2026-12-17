@@ -149,6 +149,8 @@ const EXPIRY_RENEWAL_SPACING_MS = 2_000;
 const EXPIRY_RELOAD_COOLDOWN_MS = 10_000;
 /** How long an expiry reload waits for its licence outcome before carrying on. */
 const RELOAD_LICENCE_WAIT_MS = 15_000;
+/** After a play that starts without a live grant, how long requests wait for the session's new ticket. */
+const PAUSED_HOLD_PLAYING_WAIT_MS = 15_000;
 /** Licence failures that belong to the expiry reload in progress. */
 const RELOAD_LICENCE_FAILURES: ReadonlySet<number> = new Set([
   shaka.util.Error.Code.LICENSE_REQUEST_FAILED,
@@ -395,6 +397,14 @@ export default function DrmVideo({
       // is bound to that ticket's remaining life, so when the licence expires
       // that ticket is spent: only a newer one can license the reload.
       let licensedTicketId: string | null = null;
+      // A licence that expired while the video was paused, waiting for play.
+      // Renewing it at once would spend a licence (and a heartbeat) on a paused
+      // player, and after the idle release there is no ticket to renew it with.
+      let expiryPending = false;
+      // Until when requests wait for the session's re-issued ticket after a
+      // play that started without one (the page resumes a parked session on
+      // that same 'play' event). Plays with a live grant leave this alone.
+      let resumeHoldUntil = -Infinity;
       let qaEnabled = false;
       try {
         qaEnabled = Boolean(redgeVideoId && sessionStorage.getItem(REDGE_QA_STORAGE_KEY) === redgeVideoId);
@@ -410,6 +420,26 @@ export default function DrmVideo({
         const types = shaka.net.NetworkingEngine.RequestType;
         const currentTicket = () => disposed ? null : currentRedgeGrant()?.ticketId ?? null;
         const manifestRequests = new AbortController();
+        /**
+         * Resolves once a live grant exists, or the player is gone, or playback
+         * has run for PAUSED_HOLD_PLAYING_WAIT_MS since a play that started
+         * without one (the request then goes on and fails exactly as before).
+         * No bound while paused: a parked player may stay parked for as long
+         * as the student is away, and nothing is fetched while it waits.
+         */
+        const waitForGrantAfterPause = async () => {
+          while (!disposed && !currentRedgeGrant()) {
+            if (video && !video.paused && Date.now() >= resumeHoldUntil) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+          }
+        };
+        // Every Redge request (filter, and each segment send including retries)
+        // passes here: no live grant while paused or right after a resume waits.
+        const holdWhileParked = async () => {
+          if (currentTicket() || !(video?.paused || Date.now() < resumeHoldUntil)) return;
+          mark('RD_PAUSED_HOLD');
+          await waitForGrantAfterPause();
+        };
         const routes = new RedgeMediaRoutes(currentTicket, async (ticketId) => {
           const response = await fetch(redgeProxyRoutes(ticketId, redgeVideoId).manifest, {
             cache: 'no-store',
@@ -421,7 +451,7 @@ export default function DrmVideo({
           if (!response.ok) throw new Error('Playback manifest unavailable');
           return redgeManifestUrls(new TextDecoder().decode(unwrapRedgeResponse(await response.arrayBuffer(), 'manifest')));
         });
-        const media = registerRedgeMedia(shaka, routes, currentTicket, qaTrace);
+        const media = registerRedgeMedia(shaka, routes, currentTicket, qaTrace, holdWhileParked);
         abortRedge = () => {
           manifestRequests.abort();
           media.unregister();
@@ -461,6 +491,13 @@ export default function DrmVideo({
         }
         engine.registerRequestFilter(async (type, request) => {
           if (type !== types.LICENSE && type !== types.SEGMENT && type !== types.MANIFEST) return;
+          // Paused with no live grant (the session's idle release gave the
+          // ticket back), or just resumed from that: hold this request until
+          // the session has re-issued a ticket through the normal server
+          // checks. Failing it instead (a seek or buffer refill while parked)
+          // ended the lesson with "Protected playback failed". Nothing is
+          // fetched meanwhile, so this widens no access.
+          await holdWhileParked();
           if (!currentTicket() && !renewing && Date.now() - lastRenewal >= 5000) {
             lastRenewal = Date.now();
             renewing = Promise.resolve(redgeCallbacks.current.renewRedgeTicket?.()).finally(() => { renewing = undefined; });
@@ -877,6 +914,45 @@ export default function DrmVideo({
         restoringLicense = false;
         if (!disposed) setFatal('Protected playback could not resume. Please reload the lesson.');
       };
+      // The expiry recovery of PR 26, unchanged: reload at once with a newer
+      // valid ticket, otherwise (outside the loop guard) wait for the session's
+      // next ticket through its heartbeat. False when neither applies.
+      const recoverExpiredLicence = (): boolean => {
+        const live = currentRedgeGrant();
+        const now = Date.now();
+        if (live && isFreshGrant(live, now)) {
+          lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
+          restoringLicense = true;
+          mark('RD_EXPIRY_RELOAD');
+          void restoreExpiredLicense();
+          return true;
+        }
+        if (!lastLicenseRestore || now - lastLicenseRestore.startedAt >= EXPIRY_RELOAD_COOLDOWN_MS) {
+          // The licence ran out before the session's next rotation landed
+          // (a heartbeat throttled in a background tab, a slow API, or - for
+          // a deferred expiry - the session re-issuing after its idle release).
+          restoringLicense = true;
+          mark('RD_EXPIRY_WAIT');
+          void renewThenRestore();
+          return true;
+        }
+        return false;
+      };
+      // Play after an expiry deferred while paused: the same recovery as an
+      // expiry during playback. The page resumes a parked session on this same
+      // 'play' event, and renewThenRestore waits (bounded) for its new ticket.
+      const resumeDeferredExpiry = () => {
+        if (!expiryPending || restoringLicense || disposed) return;
+        expiryPending = false;
+        if (recoverExpiredLicence()) return;
+        setFatal('Protected playback could not resume. Please reload the lesson.');
+      };
+      if (redgeVideoId) {
+        video?.addEventListener('play', () => {
+          if (!currentRedgeGrant()) resumeHoldUntil = Date.now() + PAUSED_HOLD_PLAYING_WAIT_MS;
+          resumeDeferredExpiry();
+        });
+      }
       player.addEventListener('error', (event: unknown) => {
         if (disposed) return;
         const detail = (event as {
@@ -908,23 +984,17 @@ export default function DrmVideo({
         if (restoringLicense) return;
         if (redgeVideoId && redgeLoaded && code === shaka.util.Error.Code.EXPIRED) {
           mark('RD_CDM_EXPIRED');
-          const live = currentRedgeGrant();
-          const now = Date.now();
-          if (live && isFreshGrant(live, now)) {
-            lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
-            restoringLicense = true;
-            mark('RD_EXPIRY_RELOAD');
-            void restoreExpiredLicense();
+          // Already waiting for play: one deferred renewal is enough.
+          if (expiryPending) return;
+          if (video?.paused) {
+            // Paused (and, after the idle release, without a ticket): renew
+            // only when the student plays again. Nothing is requested now.
+            expiryPending = true;
+            mark('RD_EXPIRY_DEFERRED');
+            void qaTrace?.({ phase: 'expiry-deferred', current: currentRedgeGrant()?.ticketId });
             return;
           }
-          if (!lastLicenseRestore || now - lastLicenseRestore.startedAt >= EXPIRY_RELOAD_COOLDOWN_MS) {
-            // The licence ran out before the session's next rotation landed
-            // (a heartbeat throttled in a background tab, or a slow API).
-            restoringLicense = true;
-            mark('RD_EXPIRY_WAIT');
-            void renewThenRestore();
-            return;
-          }
+          if (recoverExpiredLicence()) return;
         }
         const name = Object.entries(shaka.util.Error.Code).find(([, v]) => v === code)?.[0] ?? 'UNKNOWN';
 

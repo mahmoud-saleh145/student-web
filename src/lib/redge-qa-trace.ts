@@ -20,7 +20,7 @@ export function redgeGatewayReason(headers: unknown) {
 export type RedgeQaEvent = {
   phase: 'media-denied' | 'media-ok' | 'media-retry' | 'media-retry-ok' | 'media-retry-error' |
     'manifest' | 'manifest-refresh' | 'license-request' | 'license-response' |
-    'player-error' | 'cdm-update' | 'cdm-expiry' | 'reload-ok' | 'reload-error';
+    'player-error' | 'cdm-update' | 'cdm-expiry' | 'expiry-deferred' | 'reload-ok' | 'reload-error';
   ticket?: string;
   current?: string;
   status?: number | null;
