@@ -727,3 +727,121 @@ test('Redge stays fail-closed when the renewal heartbeat is refused with 403', a
   });
   expect(playing).toBe(false);
 });
+
+// --- Redge licence lifetime decoupled from the ticket (2026-12-17) -----------
+
+const REDGE_SHAPE = () => process.env.PLAYBACK_REDGE_SHAPE !== '1';
+const isTicketRelease = (c: Call) => c.method === 'DELETE' && /^playback\/tickets\//.test(c.path);
+const FATAL_ANY = /Protected playback (could not resume|failed)/;
+const PARK_AFTER_MS = 640_000;
+
+async function startRedge(page: Page, context: BrowserContext, baseURL: string, clock = false) {
+  await signIn(context, baseURL);
+  const fixture = await redgeFixture(page);
+  const calls = await serve(page, { redgeManifest: fixture });
+  await installKeyExpiry(page);
+  // Start the page clock 10:40 behind, so the tests' fastForward('10:40') lands
+  // on real time again: the stand-in backend stamps ticket expiry with Node's
+  // real clock, and a skewed page clock would see every new ticket as expired.
+  if (clock) await page.clock.install({ time: Date.now() - PARK_AFTER_MS });
+  await ensureWidevine(page);
+  await page.goto('/player/sintel-fixture');
+  await startPlaying(page);
+  await expect.poll(() => currentTime(page)).toBeGreaterThan(2);
+  return calls;
+}
+
+test('Redge ticket rotations re-sign media without a licence request, reload or new ticket', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  const calls = await startRedge(page, context, baseURL!);
+  await page.waitForTimeout(3_000);
+  const licencesAtStart = calls.filter(isRedgeLicence).length;
+  const t0 = await currentTime(page);
+  const start = Date.now();
+  // Heartbeats every 10 s; the stand-in backend rotates the ticket on EVERY beat.
+  await page.waitForTimeout(36_000);
+  const t1 = await currentTime(page);
+  const beats = calls.filter((c) => /heartbeat$/.test(c.path) && c.at >= start);
+  const rotatedIds = new Set(beats.map((b) => b.path.split('/')[2]));
+  const refreshes = calls.filter((c) => isRedgeManifest(c) && c.at >= start);
+  console.log('[e2e-measure] rotations ' + JSON.stringify({ beats: beats.length, distinctTickets: rotatedIds.size,
+    manifestRefreshes: refreshes.length, licencesAtStart, licencesAfter: calls.filter(isRedgeLicence).length, t0, t1 }));
+  expect(rotatedIds.size).toBeGreaterThanOrEqual(3);
+  expect(calls.filter(isRedgeLicence)).toHaveLength(licencesAtStart);
+  expect(calls.filter(isTicketIssue)).toHaveLength(1);
+  expect(await sameElement(page)).toBe('original-element');
+  expect(t1).toBeGreaterThan(t0 + 28);
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+});
+
+test('a Redge licence that expires while paused is renewed only when playback resumes', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  const calls = await startRedge(page, context, baseURL!);
+  await page.evaluate(() => document.querySelector('video')!.pause());
+  const position = await currentTime(page);
+  const expiredAt = Date.now();
+  expect(await page.evaluate(() => (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys())).toBeGreaterThan(0);
+  await page.waitForTimeout(8_000);
+  const whilePaused = calls.filter((c) => isRedgeLicence(c) && c.at >= expiredAt).length;
+  const reloadsWhilePaused = calls.filter((c) => isRedgeManifest(c) && c.at >= expiredAt).length;
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+  const resumedAt = Date.now();
+  await page.evaluate(() => document.querySelector('video')!.play()).catch(() => undefined);
+  await expect.poll(() => currentTime(page), { timeout: 30_000 }).toBeGreaterThan(position + 5);
+  const afterPlay = calls.filter((c) => isRedgeLicence(c) && c.at >= resumedAt).length;
+  console.log('[e2e-measure] paused-expiry ' + JSON.stringify({ whilePaused, reloadsWhilePaused, afterPlay, position,
+    resumedFrom: position }));
+  expect(whilePaused).toBe(0);
+  expect(afterPlay).toBe(1);
+  expect(await currentTime(page)).toBeGreaterThanOrEqual(position);
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+  expect(calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('a Redge licence that expires after the idle release resumes on play instead of failing', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  const calls = await startRedge(page, context, baseURL!, true);
+  await page.evaluate(() => document.querySelector('video')!.pause());
+  const position = await currentTime(page);
+  // Paused past the 10-minute idle release: the next heartbeat parks the session
+  // and gives the ticket back.
+  await page.clock.fastForward(PARK_AFTER_MS);
+  await expect.poll(() => calls.some(isTicketRelease), { timeout: 30_000 }).toBe(true);
+  const parkedAt = Date.now();
+  expect(await page.evaluate(() => (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys())).toBeGreaterThan(0);
+  await page.waitForTimeout(6_000);
+  const fatalWhileParked = await page.getByText(FATAL_ANY).count();
+  const licencesWhileParked = calls.filter((c) => isRedgeLicence(c) && c.at >= parkedAt).length;
+  const resumedAt = Date.now();
+  await page.evaluate(() => document.querySelector('video')?.play()).catch(() => undefined);
+  await expect.poll(() => currentTime(page), { timeout: 40_000 }).toBeGreaterThan(position + 5);
+  const issuedAfter = calls.filter((c) => isTicketIssue(c) && c.at >= resumedAt).length;
+  const licencesAfter = calls.filter((c) => isRedgeLicence(c) && c.at >= resumedAt).length;
+  console.log('[e2e-measure] parked-expiry ' + JSON.stringify({ fatalWhileParked, licencesWhileParked, issuedAfter, licencesAfter, position }));
+  expect(fatalWhileParked).toBe(0);
+  expect(licencesWhileParked).toBe(0);
+  expect(issuedAfter).toBe(1);
+  expect(licencesAfter).toBe(1);
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+});
+
+test('seeking a Redge lesson while parked waits for play instead of failing', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  const calls = await startRedge(page, context, baseURL!, true);
+  await page.evaluate(() => document.querySelector('video')!.pause());
+  await page.clock.fastForward(PARK_AFTER_MS);
+  await expect.poll(() => calls.some(isTicketRelease), { timeout: 30_000 }).toBe(true);
+  // Far outside the buffer: needs new segments, which need a ticket.
+  await page.evaluate(() => { document.querySelector('video')!.currentTime = 60; });
+  await page.waitForTimeout(5_000);
+  const fatalWhileParked = await page.getByText(FATAL_ANY).count();
+  const resumedAt = Date.now();
+  await page.evaluate(() => document.querySelector('video')?.play()).catch(() => undefined);
+  await expect.poll(() => currentTime(page), { timeout: 40_000 }).toBeGreaterThan(64);
+  console.log('[e2e-measure] parked-seek ' + JSON.stringify({ fatalWhileParked,
+    issuedAfter: calls.filter((c) => isTicketIssue(c) && c.at >= resumedAt).length,
+    licencesAfter: calls.filter((c) => isRedgeLicence(c) && c.at >= resumedAt).length }));
+  expect(fatalWhileParked).toBe(0);
+  expect(calls.filter((c) => isTicketIssue(c) && c.at >= resumedAt)).toHaveLength(1);
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+});
