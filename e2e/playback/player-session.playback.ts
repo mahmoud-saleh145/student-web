@@ -882,3 +882,48 @@ test('seeking a Redge lesson while parked waits for play instead of failing', as
   expect(calls.filter((c) => isTicketIssue(c) && c.at >= resumedAt)).toHaveLength(1);
   await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
 });
+
+/**
+ * The 30-minute pilot: a licence that outlives its 300 s ticket. Public UAT
+ * licences do not expire on their own, which is exactly that shape. Ticket
+ * rotations must then cost nothing - no reload, no licence, no certificate -
+ * and when the long licence finally ends there is exactly one reload with one
+ * licence. The player's own report (playback/redge/client-stats) must agree
+ * with what the stand-in backend saw.
+ */
+test('a licence that outlives its ticket rides through rotations, then reloads once with one licence', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  test.setTimeout(240_000);
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  const licences = () => run.calls.filter(isRedgeLicence).length;
+  const certificates = () => run.calls.filter(isRedgeCertificate).length;
+  const [licencesAtStart, certificatesAtStart, rotated] = [licences(), certificates(), run.calls.stats.rotations];
+  await expect.poll(() => run.calls.stats.rotations, { timeout: 90_000 }).toBeGreaterThanOrEqual(rotated + 4);
+  const t = await currentTime(page);
+  await expect.poll(() => currentTime(page)).toBeGreaterThan(t + 2);
+  expect(licences()).toBe(licencesAtStart);
+  expect(certificates()).toBe(certificatesAtStart);
+  expect(await sameElement(page)).toBe('original-element');
+
+  const at = await run.expire();
+  await expect.poll(() => run.licencesSince(at).length, { timeout: 20_000 }).toBe(1);
+  const resumed = await currentTime(page);
+  await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(resumed + 2);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+  expect(run.calls.filter((c) => isRedgeCertificate(c) && c.at >= at)).toHaveLength(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+
+  await page.getByRole('link', { name: 'Back' }).click(); // in-app navigation unmounts the player
+  const reports = () => run.calls.filter((c) => c.method === 'POST' && c.path === 'playback/redge/client-stats');
+  await expect.poll(() => reports().length, { timeout: 15_000 }).toBeGreaterThan(0);
+  const totals: Record<string, number> = {};
+  for (const { body } of reports()) {
+    for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+      if (typeof value === 'number') totals[key] = (totals[key] ?? 0) + value;
+    }
+  }
+  console.log('[e2e-long-licence] ' + JSON.stringify({ rotations: run.calls.stats.rotations - rotated, ...totals }));
+  expect(totals).toMatchObject({ loads: 1, expiryReloads: 1, certificateRequests: certificatesAtStart, licenceRequests: licencesAtStart + 1, segmentRecoveries: 0 });
+  expect(totals.playingSeconds).toBeGreaterThan(30);
+  expect(reports().every(({ body }) => !('fatal' in (body as object)))).toBe(true);
+});

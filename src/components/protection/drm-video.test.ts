@@ -676,9 +676,9 @@ test('disposed player initialization stops before installing Redge filters or lo
 });
 
 test('Redge distinguishes initial load, expiry recovery, certificate and license in its local trace', () => {
-  assert.match(code, /if \(redgeVideoId\) \{\s*mark\('RD_INITIAL_LOAD'\);\s*await player\.load/);
+  assert.match(code, /if \(redgeVideoId\) \{\s*mark\('RD_INITIAL_LOAD'\);\s*redgeStats\?\.count\('loads'\);\s*await player\.load/);
   assert.match(code, /Code\.EXPIRED\) \{\s*mark\('RD_CDM_EXPIRED'\)/);
-  assert.match(code, /mark\('RD_EXPIRY_RELOAD'\);\s*void restoreExpiredLicense\(\)/);
+  assert.match(code, /mark\('RD_EXPIRY_RELOAD'\);\s*redgeStats\?\.count\('expiryReloads'\);\s*void restoreExpiredLicense\(\)/);
   assert.match(code, /mark\(challenge\.byteLength < 50 \? 'RD_CERT_REQ' : 'RD_LICENSE_REQ'\)/);
   assert.match(code, /data-redge-test-trace=\{process\.env\.NODE_ENV === 'development'/);
 });

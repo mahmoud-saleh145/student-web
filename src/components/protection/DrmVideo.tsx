@@ -97,6 +97,7 @@ const MAC_USE_SAFARI_MESSAGE =
 import { allowRedgeLicenseRecovery, REDGE_SERVICE_CERTIFICATE_REQUEST, redgeCertificates, RedgeMediaRoutes, redgeManifestUrls, redgeProxyRoutes, widevineServiceCertificate, wrapRedgeChallenge, unwrapRedgeResponse } from '@/lib/redge-transport';
 import { PLAYBACK_RATES, usePlayerStore } from '@/store/stores';
 import { WEB_REQUEST_HEADER } from '@/lib/web-request';
+import { RedgeClientStats } from '@/lib/redge-client-stats';
 
 function setProtectedPlaybackRate(player: shaka.Player, video: HTMLVideoElement, rate: number) {
   video.defaultPlaybackRate = rate;
@@ -143,6 +144,8 @@ type Props = {
 
 /** How long a licence expiry waits for the session's next ticket before giving up. */
 const EXPIRY_RENEWAL_WAIT_MS = 20_000;
+/** How often a Redge player reports its counters (and once more when it closes). */
+const REDGE_STATS_INTERVAL_MS = 5 * 60_000;
 /** Minimum gap between renewal requests while waiting (the session dedups in-flight ones). */
 const EXPIRY_RENEWAL_SPACING_MS = 2_000;
 /** A second expiry this soon after a reload started is a loop, not a renewal. */
@@ -286,6 +289,21 @@ export default function DrmVideo({
     let disposed = false;
     let abortRedge: (() => void) | undefined;
     let video: HTMLVideoElement | null = null;
+    // Redge only: licences, reloads, recoveries and failures per watched time,
+    // reported as counts (no ticket, video or position) every few minutes and
+    // when the player closes. Best effort: a refused report changes nothing.
+    const redgeStats = drm.redgeVideoId ? new RedgeClientStats() : null;
+    const reportRedgeStats = () => {
+      const report = redgeStats?.take();
+      if (!report) return;
+      void fetch('/api/proxy/playback/redge/client-stats', {
+        method: 'POST', keepalive: true, credentials: 'same-origin', cache: 'no-store',
+        headers: { 'content-type': 'application/json', [WEB_REQUEST_HEADER]: '1' },
+        body: JSON.stringify(report),
+      }).catch(() => undefined);
+    };
+    const redgeStatsTimer = redgeStats ? window.setInterval(reportRedgeStats, REDGE_STATS_INTERVAL_MS) : undefined;
+    if (redgeStats) window.addEventListener('pagehide', reportRedgeStats);
 
     traceStartRef.current = performance.now();
     setTrace([]);
@@ -515,6 +533,7 @@ export default function DrmVideo({
           if (!request.body) throw new Error('Invalid playback challenge');
           const challenge = request.body;
           mark(challenge.byteLength < 50 ? 'RD_CERT_REQ' : 'RD_LICENSE_REQ');
+          redgeStats?.count(challenge.byteLength < 50 ? 'certificateRequests' : 'licenceRequests');
           if (challenge.byteLength >= 50) licensedTicketId = ticketId;
           if (qaTrace) {
             const grant = currentRedgeGrant();
@@ -582,6 +601,7 @@ export default function DrmVideo({
       const redgeCertificate = redgeVideoId ? await redgeCertificates.get(async () => {
         const grant = currentRedgeGrant();
         if (!grant) return null;
+        redgeStats?.count('certificateRequests');
         const response = await fetch(redgeProxyRoutes(grant.ticketId, redgeVideoId).license, {
           method: 'POST',
           cache: 'no-store',
@@ -589,7 +609,8 @@ export default function DrmVideo({
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', [WEB_REQUEST_HEADER]: '1' },
           body: wrapRedgeChallenge(REDGE_SERVICE_CERTIFICATE_REQUEST, redgeVideoId),
-          signal: AbortSignal.timeout(10_000),
+          // Short: on failure the CDM asks itself, so a slow API must not hold the first frame long.
+          signal: AbortSignal.timeout(5_000),
         });
         if (!response.ok) return null;
         const certificate = widevineServiceCertificate(unwrapRedgeResponse(await response.arrayBuffer(), 'payload'));
@@ -927,6 +948,7 @@ export default function DrmVideo({
           if (live && isFreshGrant(live, now)) {
             lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
             mark('RD_EXPIRY_RELOAD');
+            redgeStats?.count('expiryReloads');
             await restoreExpiredLicense();
             return;
           }
@@ -958,6 +980,7 @@ export default function DrmVideo({
           lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
           restoringLicense = true;
           mark('RD_EXPIRY_RELOAD');
+          redgeStats?.count('expiryReloads');
           void restoreExpiredLicense();
           return true;
         }
@@ -1011,6 +1034,7 @@ export default function DrmVideo({
             // Also during an expiry reload: the reload's outcome cannot restart
             // a stream Shaka stopped after it started.
             mark('RD_SEGMENT_RECOVERY');
+            redgeStats?.count('segmentRecoveries');
             if (!detail?.handled) player.retryStreaming(delay);
             return;
           }
@@ -1103,6 +1127,7 @@ export default function DrmVideo({
             : `DRM_PLAYBACK_${name}`;
         mark(fpStage ? `ERR_${fpStage}` : media ? `ERR_${name}_${media.code}` : `ERR_${name}`);
         setStage(reported);
+        redgeStats?.failed(name);
         cbs.current.onError?.(reported);
       });
 
@@ -1110,6 +1135,7 @@ export default function DrmVideo({
         mark('MANIFEST');
         if (redgeVideoId) {
           mark('RD_INITIAL_LOAD');
+          redgeStats?.count('loads');
           await player.load(manifestUrl, redgeCallbacks.current.initialPosition);
         }
         else await player.load(manifestUrl);
@@ -1148,6 +1174,7 @@ export default function DrmVideo({
         const reported = fpStage ? `DRM_FAIRPLAY_${fpStage}` : `DRM_PLAYBACK_${name}`;
         mark(fpStage ? `ERR_${fpStage}` : media ? `ERR_${name}_${media.code}` : `ERR_${name}`);
         setStage(reported);
+        redgeStats?.failed(name);
         cbs.current.onError?.(reported);
         return;
       }
@@ -1198,6 +1225,15 @@ export default function DrmVideo({
       mediaElement?.addEventListener('play', () => cbs.current.onPlayback?.());
       mediaElement?.addEventListener('pause', () => cbs.current.onPause?.());
       mediaElement?.addEventListener('timeupdate', () => cbs.current.onTimeUpdate?.());
+      if (redgeStats && mediaElement) {
+        // Wall-clock playing time between progress events (played() ignores gaps > 2 s).
+        let lastTick = performance.now();
+        mediaElement.addEventListener('timeupdate', () => {
+          const now = performance.now();
+          if (!mediaElement.paused && !mediaElement.seeking) redgeStats.played((now - lastTick) / 1000);
+          lastTick = now;
+        });
+      }
       mediaElement?.addEventListener('seeking', () => cbs.current.onSeeking?.());
       mediaElement?.addEventListener('seeked', () => cbs.current.onSeeked?.());
       mediaElement?.addEventListener('waiting', () => cbs.current.onWaiting?.());
@@ -1220,6 +1256,11 @@ export default function DrmVideo({
     return () => {
       disposed = true;
       abortRedge?.();
+      if (redgeStats) {
+        window.clearInterval(redgeStatsTimer);
+        window.removeEventListener('pagehide', reportRedgeStats);
+        reportRedgeStats();
+      }
       cbs.current.onMediaElement?.(null);
       // Stop the CDM and release the licence immediately on unmount/navigation.
       if (playerRef.current) {
