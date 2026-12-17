@@ -114,3 +114,18 @@ export function createRestoreRetry() {
     },
   };
 }
+
+const CATEGORY_DRM = 6;
+const LICENSE_REQUEST_FAILED = 6007;
+
+/**
+ * A licence request of the expiry reload that failed for a temporary reason.
+ * Shaka wraps the network error as data[0]; it is classified exactly like a
+ * failed reload, so 401/403/404 and a licence the CDM rejected stay fatal.
+ */
+export function isTransientLicenceFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const { category, code, data } = error as ShakaErrorLike;
+  if (category !== CATEGORY_DRM || code !== LICENSE_REQUEST_FAILED || !Array.isArray(data)) return false;
+  return isTransientRestoreFailure(data[0]);
+}
