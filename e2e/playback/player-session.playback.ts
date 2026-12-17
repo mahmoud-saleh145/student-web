@@ -633,6 +633,7 @@ async function normalRenewal(page: Page, run: Awaited<ReturnType<typeof playRedg
   const t = await currentTime(page);
   await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(t + 2);
   await expect(page.getByText(FATAL)).toHaveCount(0);
+  return at;
 }
 
 const EXPIRED_FATAL = /Protected playback failed \(EXPIRED\)|could not resume/;
@@ -664,10 +665,14 @@ test('Redge recovers when the licence expires one second before an in-flight rot
 test('Redge renews on demand when the licence expires between heartbeats', async ({ page, context, baseURL }) => {
   test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
   const run = await playRedgeWithControlledBeats(page, context, baseURL!);
-  await normalRenewal(page, run);
+  const renewedAt = await normalRenewal(page, run);
   // No rotation pending; the next timer beat is up to 10 s away and slow.
+  // Expire just after a timer beat that is clear of the 10 s reload-loop
+  // guard (a second expiry inside it is a loop, and fatal by design).
   run.plan.rotate = false;
-  await page.waitForRequest((r) => /\/heartbeat$/.test(r.url()), { timeout: 25_000 });
+  do {
+    await page.waitForRequest((r) => /\/heartbeat$/.test(r.url()), { timeout: 25_000 });
+  } while (Date.now() - renewedAt < 10_500);
   await page.waitForTimeout(500);
   run.plan.rotate = true;
   run.plan.delayMs = 2_500;
