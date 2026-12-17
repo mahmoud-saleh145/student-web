@@ -63,6 +63,8 @@ async function serve(
     /** Answer that heartbeat with an HTTP error, as the proxy would relay it. */
     errorOnBeat?: { beat: number; status: number; code: string; when?: () => boolean };
     redgeManifest?: string;
+    /** HTTP status to answer the Redge manifest with, or null to serve it. */
+    manifestStatus?: () => number | null;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -104,6 +106,10 @@ async function serve(
     if (path === `playback/videos/${videoId}/allowance`) return ok({ used: 0, limit: 3, remaining: 3 });
     const manifest = /^playback\/tickets\/(tk-\d+)\/dash\/sintel-fixture\/manifest\.mpd$/.exec(path);
     if (options.redgeManifest && manifest) {
+      const status = options.manifestStatus?.() ?? null;
+      if (status !== null) {
+        return route.fulfill({ status, contentType: 'application/json', json: { success: false, error: { code: 'E2E', message: 'E2E' } } });
+      }
       return ok({ manifest: options.redgeManifest.replace(/<BaseURL>([^<]+)<\/BaseURL>/g, (_, relative: string) => {
         const signed = new URL(relative, MANIFEST);
         signed.searchParams.set('tid', manifest[1]!);
@@ -372,3 +378,127 @@ test('Redge-shaped DASH selects a rendition, preserves the watermark in fullscre
   expect(await currentTime(page)).toBeGreaterThanOrEqual(35);
   await expect(page.getByLabel('Playback speed')).toHaveValue('1.25');
 });
+
+/** The Redge fixture manifest: public Sintel, AVC video and audio only. */
+async function redgeFixture(page: Page) {
+  const source = await page.request.get(MANIFEST);
+  expect(source.ok()).toBe(true);
+  return (await source.text()).replace(/<AdaptationSet\b[^>]*>[\s\S]*?<\/AdaptationSet>/g, (set) => {
+    if (/contentType="text"/.test(set)) return '';
+    if (/contentType="video"/.test(set) && !/avc1\./.test(set)) return '';
+    return set;
+  });
+}
+
+/**
+ * Lets a test mark every current Widevine key `expired`, which is what the CDM
+ * reports when a licence's duration ends. Shaka then raises EXPIRED (6014) and
+ * the player runs its expiry reload. Sessions created by that reload are new
+ * and report their real statuses.
+ */
+async function installKeyExpiry(page: Page) {
+  await page.addInitScript(() => {
+    const sessions: MediaKeySession[] = [];
+    const expired = new WeakSet<MediaKeySession>();
+    const create = MediaKeys.prototype.createSession;
+    MediaKeys.prototype.createSession = function (this: MediaKeys, ...args: Parameters<typeof create>) {
+      const session = create.apply(this, args);
+      sessions.push(session);
+      return session;
+    };
+    const real = Object.getOwnPropertyDescriptor(MediaKeySession.prototype, 'keyStatuses')!.get!;
+    Object.defineProperty(MediaKeySession.prototype, 'keyStatuses', {
+      configurable: true,
+      get(this: MediaKeySession) {
+        const map = real.call(this) as MediaKeyStatusMap;
+        if (!expired.has(this)) return map;
+        const ids: BufferSource[] = [];
+        map.forEach((_status, id) => ids.push(id));
+        return {
+          size: ids.length,
+          has: () => true,
+          get: () => 'expired',
+          forEach: (cb: (status: string, id: BufferSource, m: unknown) => void) => ids.forEach((id) => cb('expired', id, map)),
+        };
+      },
+    });
+    (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys = () => {
+      let count = 0;
+      for (const session of sessions) {
+        if (real.call(session).size === 0) continue;
+        expired.add(session);
+        session.dispatchEvent(new Event('keystatuseschange'));
+        count += 1;
+      }
+      return count;
+    };
+  });
+}
+
+const FATAL = /Protected playback could not resume/;
+const isRedgeManifest = (c: Call) => /\/dash\/sintel-fixture\/manifest\.mpd$/.test(c.path);
+const isTicketIssue = (c: Call) => /\/ticket$/.test(c.path);
+
+async function playThenExpire(page: Page, context: BrowserContext, baseURL: string, failures: (n: number) => number | null) {
+  await signIn(context, baseURL);
+  const fixture = await redgeFixture(page);
+  let expiredAt = Infinity;
+  let failed = 0;
+  const calls = await serve(page, {
+    redgeManifest: fixture,
+    manifestStatus: () => {
+      if (Date.now() < expiredAt) return null;
+      const status = failures(failed);
+      if (status !== null) failed += 1;
+      return status;
+    },
+  });
+  await installKeyExpiry(page);
+  await ensureWidevine(page);
+  await page.goto('/player/sintel-fixture');
+  await startPlaying(page);
+  await expect.poll(() => currentTime(page)).toBeGreaterThan(2);
+  const before = await currentTime(page);
+  expiredAt = Date.now();
+  expect(await page.evaluate(() => (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys())).toBeGreaterThan(0);
+  const manifestsAfter = () => calls.filter((c) => isRedgeManifest(c) && c.at >= expiredAt).length;
+  return { calls, before, manifestsAfter, failedCount: () => failed };
+}
+
+test('Redge expiry reload recovers from a temporary 503 on the manifest without a page reload', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  // Two 503s: Shaka's own manifest retry spends both, so the first reload
+  // attempt fails. Before the fix that was fatal.
+  const run = await playThenExpire(page, context, baseURL!, (n) => (n < 2 ? 503 : null));
+  await expect.poll(run.manifestsAfter, { timeout: 20_000 }).toBeGreaterThanOrEqual(3);
+  await page.evaluate(() => document.querySelector('video')?.play()).catch(() => undefined);
+  await expect.poll(() => currentTime(page), { timeout: 30_000 }).toBeGreaterThan(run.before + 2);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+  expect(run.failedCount()).toBe(2);
+  // No extra playback ticket: the reload reuses the session's current grant.
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('Redge expiry reload gives up after its retry limit when the 503s persist', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playThenExpire(page, context, baseURL!, () => 503);
+  await expect(page.getByText(FATAL)).toBeVisible({ timeout: 30_000 });
+  const attempts = run.manifestsAfter();
+  // Three loads (first + 2 retries), each with Shaka's own retry.
+  expect(attempts).toBeGreaterThanOrEqual(3);
+  expect(attempts).toBeLessThanOrEqual(6);
+  await page.waitForTimeout(5_000);
+  expect(run.manifestsAfter()).toBe(attempts);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+for (const status of [401, 403]) {
+  test(`Redge expiry reload stays fatal at once on ${status}`, async ({ page, context, baseURL }) => {
+    test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+    const run = await playThenExpire(page, context, baseURL!, () => status);
+    await expect(page.getByText(FATAL)).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(4_000);
+    expect(run.manifestsAfter()).toBe(1);
+    expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+  });
+}

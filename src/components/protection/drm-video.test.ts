@@ -684,3 +684,35 @@ test('Redge exposes quality selection for multiple authorized heights and keeps 
   assert.match(code, /area\.requestFullscreen\(\)/);
   assert.match(code, /video\.defaultPlaybackRate = rate;[\s\S]*player\.cancelTrickPlay\(\)/);
 });
+
+/**
+ * Incident: RD_SEGMENT_RECOVERY x4, RD_CDM_EXPIRED, RD_EXPIRY_RELOAD, then
+ * "Protected playback could not resume". Two gaps in the reload path:
+ *  1. While `restoringLicense` was set, the error handler returned before the
+ *     transient-segment branch, so a gateway 503 on a segment during the
+ *     reload stopped that stream with no restart (silent stall).
+ *  2. The reload was single-shot: one temporary failure of its manifest fetch
+ *     (API-routed, same API whose slowness causes the segment 503s), or a
+ *     momentary gap in the grant, went straight to the fatal message.
+ */
+describe('Redge expiry reload tolerates temporary failures', () => {
+  it('still restarts a stream after a transient segment failure during the reload', () => {
+    const segment = code.indexOf('isTransientSegmentFailure(detail)');
+    const guard = code.indexOf('if (restoringLicense) return;');
+    assert.ok(segment !== -1 && guard !== -1, 'both branches exist');
+    assert.ok(segment < guard, 'transient segment recovery runs before the reload guard');
+    // The segment branch must no longer require the original load flag only.
+    assert.match(code, /if \(redgeVideoId && redgeLoaded && isTransientSegmentFailure\(detail\)\)/);
+  });
+
+  it('retries a transient reload failure a bounded number of times before the fatal message', () => {
+    assert.match(code, /const restoreRetry = createRestoreRetry\(\);/);
+    assert.match(code, /isTransientRestoreFailure\(error\)/);
+    assert.match(code, /mark\('RD_EXPIRY_RETRY'\)/);
+    // A disposed player never retries, and every retry reloads through the
+    // same request filter (no new ticket is issued by the player itself).
+    assert.match(code, /if \(disposed\) return;\s*continue;/);
+    assert.doesNotMatch(code, /requestPlaybackTicket/);
+    assert.match(code, /setFatal\('Protected playback could not resume\. Please reload the lesson\.'\)/);
+  });
+});
