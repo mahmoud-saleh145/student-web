@@ -593,6 +593,38 @@ test('Redge expiry reload ends as soon as its new licence makes a key usable', a
   expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
 });
 
+const isRedgeCertificate = (c: Call) =>
+  /\/widevine$/.test(c.path) && Buffer.from((c.body as { payload?: string })?.payload ?? '', 'base64').byteLength < 50;
+
+/**
+ * Cost: an expiry reload builds a new MediaKeys, and its CDM used to ask the
+ * licence route for the Widevine service certificate every time - one more
+ * Redge request and one more API round trip per reload. The certificate is now
+ * fetched once per tab and handed to every load, so the reload sends licence
+ * requests only. Logs the request counts for the report.
+ */
+test('Redge expiry reload sends no certificate request and only the licences it needs', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playThenExpire(page, context, baseURL!, () => null);
+  await expect.poll(run.licencesAfter, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+  await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(run.before + 5);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+  const before = run.calls.filter((c) => c.at < run.expiredAt);
+  const after = run.calls.filter((c) => c.at >= run.expiredAt);
+  const counts = {
+    certificatesBefore: before.filter(isRedgeCertificate).length,
+    licencesBefore: before.filter(isRedgeLicence).length,
+    certificatesAfter: after.filter(isRedgeCertificate).length,
+    licencesAfter: after.filter(isRedgeLicence).length,
+    manifestsAfter: after.filter(isRedgeManifest).length,
+  };
+  console.log('[e2e-redge-requests] ' + JSON.stringify(counts));
+  expect(counts.certificatesBefore).toBeLessThanOrEqual(1);
+  expect(counts.certificatesAfter).toBe(0);
+  expect(counts.licencesAfter).toBe(counts.licencesBefore);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
 
 /**
  * Production 2026-12-17 01:11:27Z: the licence (bound to ticket 2) expired one

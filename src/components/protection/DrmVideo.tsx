@@ -94,7 +94,7 @@ const MAC_USE_SAFARI_MESSAGE =
  *     makes no such claim. The level is not observable from EME.
  */
 
-import { allowRedgeLicenseRecovery, RedgeMediaRoutes, redgeManifestUrls, redgeProxyRoutes, wrapRedgeChallenge, unwrapRedgeResponse } from '@/lib/redge-transport';
+import { allowRedgeLicenseRecovery, REDGE_SERVICE_CERTIFICATE_REQUEST, redgeCertificates, RedgeMediaRoutes, redgeManifestUrls, redgeProxyRoutes, widevineServiceCertificate, wrapRedgeChallenge, unwrapRedgeResponse } from '@/lib/redge-transport';
 import { PLAYBACK_RATES, usePlayerStore } from '@/store/stores';
 import { WEB_REQUEST_HEADER } from '@/lib/web-request';
 
@@ -574,6 +574,39 @@ export default function DrmVideo({
       // it. The FairPlay branch below wraps it for the trace and delegates to it.
       const shakaDefaultInitDataTransform = player.getConfiguration().drm.initDataTransform;
 
+      // Redge only: the licence service's public Widevine certificate, fetched
+      // once per tab. With it set, no load (first or expiry reload) makes the
+      // CDM send its own certificate request: one Redge request and one API
+      // round trip fewer per reload. If it cannot be fetched the CDM asks for
+      // it itself, exactly as before.
+      const redgeCertificate = redgeVideoId ? await redgeCertificates.get(async () => {
+        const grant = currentRedgeGrant();
+        if (!grant) return null;
+        const response = await fetch(redgeProxyRoutes(grant.ticketId, redgeVideoId).license, {
+          method: 'POST',
+          cache: 'no-store',
+          redirect: 'error',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', [WEB_REQUEST_HEADER]: '1' },
+          body: wrapRedgeChallenge(REDGE_SERVICE_CERTIFICATE_REQUEST, redgeVideoId),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!response.ok) return null;
+        const certificate = widevineServiceCertificate(unwrapRedgeResponse(await response.arrayBuffer(), 'payload'));
+        if (!certificate) return null;
+        // Proven on a throwaway MediaKeys before any load relies on it: a
+        // certificate this CDM refuses is never kept, and the CDM asks itself.
+        const access = await navigator.requestMediaKeySystemAccess(widevine, [{
+          initDataTypes: ['cenc'],
+          videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"', robustness: 'SW_SECURE_DECODE' }],
+          audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"', robustness: 'SW_SECURE_CRYPTO' }],
+        }]);
+        const probe = await access.createMediaKeys();
+        return (await probe.setServerCertificate(certificate)) ? certificate : null;
+      }) : null;
+      if (disposed) return;
+      mark(redgeCertificate ? 'RD_CERT_KEPT' : redgeVideoId ? 'RD_CERT_BY_CDM' : 'NO_RD_CERT');
+
       player.configure({
         drm: {
           // FairPlay ONLY - see below. Left at its default for every other key
@@ -658,6 +691,7 @@ export default function DrmVideo({
             [widevine]: redgeVideoId ? {
               videoRobustness: 'SW_SECURE_DECODE',
               audioRobustness: 'SW_SECURE_CRYPTO',
+              ...(redgeCertificate ? { serverCertificate: new Uint8Array(redgeCertificate) } : {}),
             } : {
               videoRobustness: ['HW_SECURE_ALL'],
               audioRobustness: ['HW_SECURE_ALL'],
@@ -963,6 +997,12 @@ export default function DrmVideo({
           void qaTrace({ phase: code === shaka.util.Error.Code.EXPIRED ? 'cdm-expiry' : 'player-error',
             current: currentRedgeGrant()?.ticketId, code, ...redgeHttpFailure(detail) });
         }
+        if (redgeVideoId && code === shaka.util.Error.Code.INVALID_SERVER_CERTIFICATE) {
+          // The CDM refused the kept certificate: from the next load on, it
+          // asks for its own again (the behaviour before the certificate was kept).
+          redgeCertificates.forget();
+          mark('RD_CERT_REFUSED');
+        }
         if (redgeVideoId && redgeLoaded && isTransientSegmentFailure(detail)) {
           const delay = segmentRecovery.next();
           if (delay !== null) {
@@ -1077,6 +1117,7 @@ export default function DrmVideo({
       } catch (e) {
         if (disposed) return;
         const code = (e as { code?: number })?.code;
+        if (redgeVideoId && code === shaka.util.Error.Code.INVALID_SERVER_CERTIFICATE) redgeCertificates.forget();
         const name = code ? (Object.entries(shaka.util.Error.Code).find(([, v]) => v === code)?.[0] ?? 'UNKNOWN') : 'UNKNOWN';
         const fpStage = fairPlayStageFromErrorDetail(
           e as { message?: unknown; data?: unknown },
