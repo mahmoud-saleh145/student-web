@@ -67,9 +67,16 @@ async function serve(
     manifestStatus?: () => number | null;
     /** HTTP status to answer a Redge LICENCE (not certificate) request with, or null to serve it. */
     licenseStatus?: () => number | null;
+    /**
+     * Per-heartbeat behaviour, read when each heartbeat arrives: hold it for
+     * `delayMs`, answer with an HTTP `status`, or answer 200 without rotating
+     * (the real server rotates only a ticket within a minute of expiry).
+     */
+    heartbeat?: () => { delayMs?: number; rotate?: boolean; status?: number | null };
   } = {},
 ) {
   const calls: Call[] = [];
+  const stats = { beatsInFlight: 0, maxBeatsInFlight: 0, rotations: 0 };
   let issued = 0;
   let beats = 0;
   let resumePosition = 0;
@@ -151,13 +158,30 @@ async function serve(
         return ok({ ok: false, terminate: { reason: options.terminateReason ?? 'Session revoked' } });
       }
       resumePosition = Math.max(resumePosition, (body as { positionSeconds?: number })?.positionSeconds ?? 0);
-      return ok({ ok: true, terminate: null, ticket: grant(beats) });
+      const plan = options.heartbeat?.() ?? {};
+      stats.beatsInFlight += 1;
+      stats.maxBeatsInFlight = Math.max(stats.maxBeatsInFlight, stats.beatsInFlight);
+      try {
+        if (plan.delayMs) await new Promise((resolve) => setTimeout(resolve, plan.delayMs));
+        if (plan.status) {
+          return await route.fulfill({
+            status: plan.status,
+            contentType: 'application/json',
+            json: { success: false, error: { code: 'PLAYBACK_DENIED', message: 'E2E' } },
+          });
+        }
+        if (plan.rotate === false) return await ok({ ok: true, terminate: null, ticket: null });
+        stats.rotations += 1;
+        return await ok({ ok: true, terminate: null, ticket: grant(beats) });
+      } finally {
+        stats.beatsInFlight -= 1;
+      }
     }
     if (path === 'progress') return ok({});
     if (/^playback\/tickets\//.test(path) && req.method() === 'DELETE') return ok({ ok: true });
     return ok({});
   });
-  return calls;
+  return Object.assign(calls, { stats });
 }
 
 function watchLicenceAndManifest(page: Page) {
@@ -567,4 +591,139 @@ test('Redge expiry reload ends as soon as its new licence makes a key usable', a
   await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(run.before + 5);
   await expect(page.getByText(FATAL)).toHaveCount(0);
   expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+
+/**
+ * Production 2026-12-17 01:11:27Z: the licence (bound to ticket 2) expired one
+ * second before the session's rotation to ticket 3 landed - the heartbeat was
+ * throttled in a background tab and the API took 5 s. The player found no
+ * newer ticket at that instant and went fatal (EXPIRED).
+ *
+ * `rotate: false` stands in for the real server, which rotates only a ticket
+ * within a minute of expiry; the fixture otherwise rotates on every beat.
+ */
+async function playRedgeWithControlledBeats(page: Page, context: BrowserContext, baseURL: string) {
+  await signIn(context, baseURL);
+  const fixture = await redgeFixture(page);
+  const plan: { delayMs?: number; rotate?: boolean; status?: number | null } = { rotate: true };
+  const calls = await serve(page, { redgeManifest: fixture, heartbeat: () => ({ ...plan }) });
+  await installKeyExpiry(page);
+  await ensureWidevine(page);
+  await page.goto('/player/sintel-fixture');
+  await startPlaying(page);
+  await expect.poll(() => currentTime(page)).toBeGreaterThan(2);
+  const expire = async () => {
+    const at = Date.now();
+    expect(await page.evaluate(() => (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys())).toBeGreaterThan(0);
+    return at;
+  };
+  const licencesSince = (at: number) => calls.filter((c) => isRedgeLicence(c) && c.at >= at);
+  const beatsSince = (at: number) => calls.filter((c) => /heartbeat$/.test(c.path) && c.at >= at);
+  return { calls, plan, expire, licencesSince, beatsSince };
+}
+
+/** Renewal 1 as in production: rotation lands first, then the licence expires. */
+async function normalRenewal(page: Page, run: Awaited<ReturnType<typeof playRedgeWithControlledBeats>>) {
+  run.plan.rotate = true;
+  const rotated = run.calls.stats.rotations;
+  await expect.poll(() => run.calls.stats.rotations, { timeout: 25_000 }).toBeGreaterThan(rotated);
+  const at = await run.expire();
+  await expect.poll(() => run.licencesSince(at).length, { timeout: 20_000 }).toBeGreaterThanOrEqual(1);
+  const t = await currentTime(page);
+  await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(t + 2);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+}
+
+const EXPIRED_FATAL = /Protected playback failed \(EXPIRED\)|could not resume/;
+
+test('Redge recovers when the licence expires one second before an in-flight rotation lands', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  await normalRenewal(page, run);
+  // Renewal 2: the reload licensed the current ticket; nothing rotates until a
+  // slow heartbeat (3 s) that is already in flight when the licence expires.
+  run.plan.rotate = false;
+  await page.waitForTimeout(1_000);
+  run.plan.rotate = true;
+  run.plan.delayMs = 3_000;
+  await page.waitForRequest((r) => /\/heartbeat$/.test(r.url()), { timeout: 25_000 });
+  await page.waitForTimeout(2_000);
+  const at = await run.expire();
+  // The rotation lands ~1 s after the expiry; the player waits for it.
+  await expect.poll(() => run.licencesSince(at).length, { timeout: 25_000 }).toBeGreaterThanOrEqual(1);
+  run.plan.delayMs = 0;
+  const t = await currentTime(page);
+  await expect.poll(() => currentTime(page), { timeout: 25_000 }).toBeGreaterThan(t + 3);
+  await expect(page.getByText(EXPIRED_FATAL)).toHaveCount(0);
+  // It joined the heartbeat in flight: never two at once, no new ticket.
+  expect(run.calls.stats.maxBeatsInFlight).toBe(1);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('Redge renews on demand when the licence expires between heartbeats', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  await normalRenewal(page, run);
+  // No rotation pending; the next timer beat is up to 10 s away and slow.
+  run.plan.rotate = false;
+  await page.waitForRequest((r) => /\/heartbeat$/.test(r.url()), { timeout: 25_000 });
+  await page.waitForTimeout(500);
+  run.plan.rotate = true;
+  run.plan.delayMs = 2_500;
+  const at = await run.expire();
+  await expect.poll(() => run.licencesSince(at).length, { timeout: 25_000 }).toBeGreaterThanOrEqual(1);
+  // The renewal came from the expiry, not the 10 s timer.
+  expect(run.beatsSince(at)[0]!.at - at).toBeLessThan(2_000);
+  run.plan.delayMs = 0;
+  const t = await currentTime(page);
+  await expect.poll(() => currentTime(page), { timeout: 25_000 }).toBeGreaterThan(t + 3);
+  await expect(page.getByText(EXPIRED_FATAL)).toHaveCount(0);
+  expect(run.calls.stats.maxBeatsInFlight).toBe(1);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('Redge reports a renewal that never produces a new ticket, after a bounded wait', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  await normalRenewal(page, run);
+  run.plan.rotate = false;
+  // Past the 10 s reload-loop guard, so this exercises the renewal wait.
+  await page.waitForTimeout(11_000);
+  const at = await run.expire();
+  await expect(page.getByText(/could not resume/)).toBeVisible({ timeout: 35_000 });
+  const elapsed = Date.now() - at;
+  // It waited (20 s bound), then gave up.
+  expect(elapsed).toBeGreaterThanOrEqual(19_000);
+  expect(elapsed).toBeLessThan(32_000);
+  // Bounded: spaced renewals only, never two at once, no reload, no ticket.
+  expect(run.beatsSince(at).length).toBeGreaterThanOrEqual(2);
+  expect(run.beatsSince(at).length).toBeLessThanOrEqual(12);
+  expect(run.calls.stats.maxBeatsInFlight).toBe(1);
+  expect(run.licencesSince(at)).toHaveLength(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('Redge stays fail-closed when the renewal heartbeat is refused with 403', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  await normalRenewal(page, run);
+  run.plan.rotate = false;
+  await page.waitForTimeout(11_000);
+  const refusedFrom = Date.now();
+  run.plan.status = 403;
+  const at = await run.expire();
+  // A renewal heartbeat is refused (the expiry's own, or a timer beat that
+  // raced it); the session ends and the player never reloads with any ticket.
+  await expect.poll(() => run.beatsSince(refusedFrom).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+  await expect(page.getByText(/not allowed to play/)).toBeVisible({ timeout: 10_000 });
+  await page.waitForTimeout(5_000);
+  expect(run.licencesSince(at)).toHaveLength(0);
+  expect(run.calls.filter((c) => isRedgeManifest(c) && c.at >= at)).toHaveLength(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+  const playing = await page.evaluate(() => {
+    const v = document.querySelector('video');
+    return !!v && !v.paused && v.readyState >= 3;
+  });
+  expect(playing).toBe(false);
 });

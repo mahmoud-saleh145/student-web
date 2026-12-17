@@ -141,6 +141,12 @@ type Props = {
 };
 
 
+/** How long a licence expiry waits for the session's next ticket before giving up. */
+const EXPIRY_RENEWAL_WAIT_MS = 20_000;
+/** Minimum gap between renewal requests while waiting (the session dedups in-flight ones). */
+const EXPIRY_RENEWAL_SPACING_MS = 2_000;
+/** A second expiry this soon after a reload started is a loop, not a renewal. */
+const EXPIRY_RELOAD_COOLDOWN_MS = 10_000;
 /** How long an expiry reload waits for its licence outcome before carrying on. */
 const RELOAD_LICENCE_WAIT_MS = 15_000;
 /** Licence failures that belong to the expiry reload in progress. */
@@ -385,6 +391,10 @@ export default function DrmVideo({
         const ticket = redgeCallbacks.current.getRedgeTicket?.();
         return ticket && Date.parse(ticket.expiresAt) > Date.now() ? ticket : null;
       };
+      // The ticket the CDM's current licence was requested with. Its duration
+      // is bound to that ticket's remaining life, so when the licence expires
+      // that ticket is spent: only a newer one can license the reload.
+      let licensedTicketId: string | null = null;
       let qaEnabled = false;
       try {
         qaEnabled = Boolean(redgeVideoId && sessionStorage.getItem(REDGE_QA_STORAGE_KEY) === redgeVideoId);
@@ -468,6 +478,7 @@ export default function DrmVideo({
           if (!request.body) throw new Error('Invalid playback challenge');
           const challenge = request.body;
           mark(challenge.byteLength < 50 ? 'RD_CERT_REQ' : 'RD_LICENSE_REQ');
+          if (challenge.byteLength >= 50) licensedTicketId = ticketId;
           if (qaTrace) {
             const grant = currentRedgeGrant();
             void qaTrace({ phase: 'license-request', ticket: ticketId,
@@ -825,6 +836,47 @@ export default function DrmVideo({
           if (!disposed) setQualityBusy(false);
         }
       };
+      // A grant that can license the reload: newer than the ticket whose
+      // licence just expired, still valid, and not a reload loop.
+      const isFreshGrant = (grant: { ticketId: string; expiresAt: string }, now: number) =>
+        grant.ticketId !== licensedTicketId && allowRedgeLicenseRecovery(grant, lastLicenseRestore, now);
+      // Expiry before rotation: ask the session for its next ticket and reload
+      // with it, within a bound. `renewRedgeTicket` is the session heartbeat,
+      // which joins a heartbeat already in flight and never runs two at once;
+      // the server rotates a ticket that is within a minute of expiring, and
+      // refuses or ends one that is past its grace. The player never issues a
+      // ticket itself, so a renewal cannot start a second session or play.
+      const renewThenRestore = async () => {
+        const deadline = Date.now() + EXPIRY_RENEWAL_WAIT_MS;
+        let lastBeat = -Infinity;
+        for (;;) {
+          if (disposed) return;
+          const live = currentRedgeGrant();
+          const now = Date.now();
+          if (live && isFreshGrant(live, now)) {
+            lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
+            mark('RD_EXPIRY_RELOAD');
+            await restoreExpiredLicense();
+            return;
+          }
+          const left = deadline - now;
+          if (left <= 0) break;
+          // Spaced, so a session that answers at once without a new ticket
+          // (stopped, parked, refused) is not asked again in a tight loop.
+          const wait = Math.max(0, lastBeat + EXPIRY_RENEWAL_SPACING_MS - now);
+          if (wait > 0) {
+            await new Promise((resolve) => window.setTimeout(resolve, Math.min(wait, left)));
+            continue;
+          }
+          lastBeat = now;
+          await Promise.race([
+            Promise.resolve(redgeCallbacks.current.renewRedgeTicket?.()).catch(() => undefined),
+            new Promise((resolve) => window.setTimeout(resolve, left)),
+          ]);
+        }
+        restoringLicense = false;
+        if (!disposed) setFatal('Protected playback could not resume. Please reload the lesson.');
+      };
       player.addEventListener('error', (event: unknown) => {
         if (disposed) return;
         const detail = (event as {
@@ -858,11 +910,19 @@ export default function DrmVideo({
           mark('RD_CDM_EXPIRED');
           const live = currentRedgeGrant();
           const now = Date.now();
-          if (live && allowRedgeLicenseRecovery(live, lastLicenseRestore, now)) {
+          if (live && isFreshGrant(live, now)) {
             lastLicenseRestore = { ticketId: live.ticketId, startedAt: now };
             restoringLicense = true;
             mark('RD_EXPIRY_RELOAD');
             void restoreExpiredLicense();
+            return;
+          }
+          if (!lastLicenseRestore || now - lastLicenseRestore.startedAt >= EXPIRY_RELOAD_COOLDOWN_MS) {
+            // The licence ran out before the session's next rotation landed
+            // (a heartbeat throttled in a background tab, or a slow API).
+            restoringLicense = true;
+            mark('RD_EXPIRY_WAIT');
+            void renewThenRestore();
             return;
           }
         }
