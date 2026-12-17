@@ -65,6 +65,8 @@ async function serve(
     redgeManifest?: string;
     /** HTTP status to answer the Redge manifest with, or null to serve it. */
     manifestStatus?: () => number | null;
+    /** HTTP status to answer a Redge LICENCE (not certificate) request with, or null to serve it. */
+    licenseStatus?: () => number | null;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -121,6 +123,12 @@ async function serve(
     if (options.redgeManifest && /^playback\/tickets\/tk-\d+\/widevine$/.test(path)) {
       // The public demo keys are licensed only by the public demo endpoint.
       const request = body as { payload?: string };
+      // A certificate request is a 2-byte challenge; only licences can fail here.
+      const isLicence = Buffer.from(request.payload ?? '', 'base64').byteLength >= 50;
+      const status = isLicence ? options.licenseStatus?.() ?? null : null;
+      if (status !== null) {
+        return route.fulfill({ status, contentType: 'application/json', json: { success: false, error: { code: 'E2E', message: 'E2E' } } });
+      }
       const response = await page.request.post(LICENSE, {
         data: Buffer.from(request.payload ?? '', 'base64'),
         headers: { 'content-type': 'application/octet-stream' },
@@ -437,16 +445,24 @@ async function installKeyExpiry(page: Page) {
 
 const FATAL = /Protected playback could not resume/;
 const isRedgeManifest = (c: Call) => /\/dash\/sintel-fixture\/manifest\.mpd$/.test(c.path);
+const isRedgeLicence = (c: Call) =>
+  /\/widevine$/.test(c.path) && Buffer.from((c.body as { payload?: string })?.payload ?? '', 'base64').byteLength >= 50;
 const isTicketIssue = (c: Call) => /\/ticket$/.test(c.path);
 
-async function playThenExpire(page: Page, context: BrowserContext, baseURL: string, failures: (n: number) => number | null) {
+async function playThenExpire(
+  page: Page,
+  context: BrowserContext,
+  baseURL: string,
+  failures: (n: number) => number | null,
+  target: 'manifest' | 'licence' = 'manifest',
+) {
   await signIn(context, baseURL);
   const fixture = await redgeFixture(page);
   let expiredAt = Infinity;
   let failed = 0;
   const calls = await serve(page, {
     redgeManifest: fixture,
-    manifestStatus: () => {
+    [target === 'manifest' ? 'manifestStatus' : 'licenseStatus']: () => {
       if (Date.now() < expiredAt) return null;
       const status = failures(failed);
       if (status !== null) failed += 1;
@@ -462,7 +478,8 @@ async function playThenExpire(page: Page, context: BrowserContext, baseURL: stri
   expiredAt = Date.now();
   expect(await page.evaluate(() => (window as unknown as { __e2eExpireKeys: () => number }).__e2eExpireKeys())).toBeGreaterThan(0);
   const manifestsAfter = () => calls.filter((c) => isRedgeManifest(c) && c.at >= expiredAt).length;
-  return { calls, before, manifestsAfter, failedCount: () => failed };
+  const licencesAfter = () => calls.filter((c) => isRedgeLicence(c) && c.at >= expiredAt).length;
+  return { calls, before, expiredAt, manifestsAfter, licencesAfter, failedCount: () => failed };
 }
 
 test('Redge expiry reload recovers from a temporary 503 on the manifest without a page reload', async ({ page, context, baseURL }) => {
@@ -502,3 +519,52 @@ for (const status of [401, 403]) {
     expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
   });
 }
+
+test('Redge expiry reload recovers when its licence request fails once with a 503', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  // Before the fix: the failure arrived while the reload was running, the
+  // error was dropped, and the video froze ~9 s later with no message.
+  const run = await playThenExpire(page, context, baseURL!, (n) => (n < 1 ? 503 : null), 'licence');
+  await expect.poll(run.licencesAfter, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => currentTime(page), { timeout: 45_000 }).toBeGreaterThan(run.before + 20);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+  expect(run.failedCount()).toBe(1);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('Redge expiry reload reports a persistent licence 503 after its retry limit', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playThenExpire(page, context, baseURL!, () => 503, 'licence');
+  await expect(page.getByText(FATAL)).toBeVisible({ timeout: 40_000 });
+  const attempts = run.licencesAfter();
+  expect(attempts).toBeGreaterThanOrEqual(2);
+  expect(attempts).toBeLessThanOrEqual(3);
+  await page.waitForTimeout(5_000);
+  expect(run.licencesAfter()).toBe(attempts);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+for (const status of [401, 403]) {
+  test(`Redge expiry reload reports a ${status} licence refusal at once`, async ({ page, context, baseURL }) => {
+    test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+    const run = await playThenExpire(page, context, baseURL!, () => status, 'licence');
+    await expect(page.getByText(FATAL)).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(4_000);
+    expect(run.licencesAfter()).toBe(1);
+    expect(run.manifestsAfter()).toBeLessThanOrEqual(2);
+    expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+  });
+}
+
+test('Redge expiry reload ends as soon as its new licence makes a key usable', async ({ page, context, baseURL }) => {
+  test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
+  const run = await playThenExpire(page, context, baseURL!, () => null);
+  const quality = page.getByLabel('Video quality');
+  // The quality menu is disabled while the reload runs; the licence wait is
+  // capped at 15 s, so finishing well before that proves the key-usable signal.
+  await expect.poll(run.licencesAfter, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
+  await expect(quality).toBeEnabled({ timeout: 8_000 });
+  await expect.poll(() => currentTime(page), { timeout: 20_000 }).toBeGreaterThan(run.before + 5);
+  await expect(page.getByText(FATAL)).toHaveCount(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});

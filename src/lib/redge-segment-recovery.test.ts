@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   createRestoreRetry,
   createSegmentRecovery,
+  isTransientLicenceFailure,
   isTransientRestoreFailure,
   REDGE_TICKET_UNAVAILABLE,
   isTransientSegmentFailure,
@@ -131,4 +132,26 @@ test('a refused or malformed expiry reload stays fatal', () => {
 test('the expiry reload is retried at most twice, with growing delays', () => {
   const retry = createRestoreRetry();
   assert.deepEqual([retry.next(), retry.next(), retry.next(), retry.next()], [1000, 2000, null, null]);
+});
+
+// --- Licence failure during an expiry reload ---
+// LICENSE_REQUEST_FAILED (category DRM 6, code 6007) carries the network error as data[0].
+const licenceFailed = (inner: unknown) => ({ category: 6, code: 6007, data: [inner] });
+
+test('a temporary licence failure during the expiry reload is retried', () => {
+  assert.equal(isTransientLicenceFailure(licenceFailed(badStatus(503, 2))), true);
+  assert.equal(isTransientLicenceFailure(licenceFailed({ category: 1, code: 1003, data: ['u', 2] })), true);
+  assert.equal(isTransientLicenceFailure(licenceFailed(
+    { category: 1, code: 1006, data: [new Error(REDGE_TICKET_UNAVAILABLE)] })), true);
+});
+
+test('a refused or rejected licence during the expiry reload stays fatal', () => {
+  for (const status of [400, 401, 403, 404]) {
+    assert.equal(isTransientLicenceFailure(licenceFailed(badStatus(status, 2))), false, String(status));
+  }
+  // The CDM rejecting a delivered licence is never retried.
+  assert.equal(isTransientLicenceFailure({ category: 6, code: 6008, data: [] }), false);
+  assert.equal(isTransientLicenceFailure(licenceFailed(null)), false);
+  assert.equal(isTransientLicenceFailure(badStatus(503, 2)), false);
+  assert.equal(isTransientLicenceFailure(undefined), false);
 });

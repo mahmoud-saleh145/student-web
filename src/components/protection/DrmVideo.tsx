@@ -46,6 +46,7 @@ import { createRedgeQaTrace, REDGE_QA_STORAGE_KEY } from '@/lib/redge-qa-trace';
 import {
   createRestoreRetry,
   createSegmentRecovery,
+  isTransientLicenceFailure,
   isTransientRestoreFailure,
   isTransientSegmentFailure,
   REDGE_TICKET_UNAVAILABLE,
@@ -139,6 +140,15 @@ type Props = {
   onMediaElement?: (element: HTMLMediaElement | null) => void;
 };
 
+
+/** How long an expiry reload waits for its licence outcome before carrying on. */
+const RELOAD_LICENCE_WAIT_MS = 15_000;
+/** Licence failures that belong to the expiry reload in progress. */
+const RELOAD_LICENCE_FAILURES: ReadonlySet<number> = new Set([
+  shaka.util.Error.Code.LICENSE_REQUEST_FAILED,
+  shaka.util.Error.Code.LICENSE_RESPONSE_REJECTED,
+  shaka.util.Error.Code.FAILED_TO_GENERATE_LICENSE_REQUEST,
+]);
 
 export default function DrmVideo({
   manifestUrl,
@@ -712,6 +722,10 @@ export default function DrmVideo({
         // remain the evidence for those stages. Observe only - no payload or
         // configuration changes.
         player.addEventListener('drmsessionupdate', () => mark('LIC_OK'));
+        // The reload's licence is in once a key is usable again.
+        player.addEventListener('keystatuschanged', () => {
+          if (reloadLicence && Object.values(player.getKeyStatuses()).includes('usable')) reloadLicence.settle();
+        });
         if (qaTrace) {
           player.addEventListener('drmsessionupdate', () => {
             const expiresAt = player.getExpiration();
@@ -728,23 +742,33 @@ export default function DrmVideo({
       const segmentRecovery = createSegmentRecovery();
       let restoringLicense = false;
       let lastLicenseRestore: { ticketId: string; startedAt: number } | null = null;
+      // The licence outcome of the reload attempt in progress. Shaka does not
+      // wait for the licence in `load()`, so its failure arrives as an error
+      // event while the reload is still running; it used to be dropped there,
+      // leaving the video frozen with no message and no retry.
+      let reloadLicence: { settle: (error?: unknown) => void } | null = null;
       const restoreExpiredLicense = async () => {
         if (!video) return;
         setQualityBusy(true);
         // Read once: a failed load leaves the element empty, so a retry must
         // not take its position or state from it.
-        const position = video.currentTime;
+        let position = video.currentTime;
         const speed = usePlayerStore.getState().rate;
         const playing = !video.paused;
         const selected = player.getVariantTracks().find((track) => track.active);
         const automatic = player.getConfiguration().abr.enabled;
-        // A temporary failure (API 5xx/timeout on the manifest, or no live
-        // grant for a moment while a heartbeat renews it) is retried a bounded
-        // number of times. Every attempt goes through the same request filter
-        // and is verified again by the API; refusals stay fatal at once.
+        // A temporary failure (API 5xx/timeout on the manifest or the licence,
+        // or no live grant for a moment while a heartbeat renews it) is retried
+        // a bounded number of times. Every attempt goes through the same
+        // request filter and is verified again by the API; refusals stay fatal
+        // at once.
         const restoreRetry = createRestoreRetry();
         try {
           for (;;) {
+            const licensed = new Promise<void>((resolve, reject) => {
+              reloadLicence = { settle: (error) => (error === undefined ? resolve() : reject(error)) };
+            });
+            licensed.catch(() => undefined);
             try {
               await player.load(manifestUrl, position);
               if (disposed) return;
@@ -753,31 +777,40 @@ export default function DrmVideo({
                 await player.unload();
                 throw new Error(REDGE_TICKET_UNAVAILABLE);
               }
+              setProtectedPlaybackRate(player, video, speed);
+              if (!automatic && selected) {
+                const matching = player.getVariantTracks().find((track) =>
+                  track.height === selected.height && track.bandwidth === selected.bandwidth &&
+                  track.language === selected.language);
+                if (matching) {
+                  player.selectVariantTrack(matching, true);
+                } else {
+                  player.configure({ abr: { enabled: true } });
+                  setQuality('auto');
+                }
+              }
+              updateQualityOptions();
+              if (playing) void video.play().catch(() => undefined);
+              // Bounded: with no outcome in time, carry on exactly as before
+              // (a later licence failure then takes the normal fatal path).
+              await Promise.race([
+                licensed,
+                new Promise((resolve) => window.setTimeout(resolve, RELOAD_LICENCE_WAIT_MS)),
+              ]);
+              if (disposed) return;
               break;
             } catch (error) {
               if (disposed) return;
-              const delay = isTransientRestoreFailure(error) ? restoreRetry.next() : null;
+              const transient = isTransientRestoreFailure(error) || isTransientLicenceFailure(error);
+              const delay = transient ? restoreRetry.next() : null;
               if (delay === null) throw error;
               mark('RD_EXPIRY_RETRY');
+              position = Math.max(position, video.currentTime);
               await new Promise((resolve) => window.setTimeout(resolve, delay));
               if (disposed) return;
               continue;
             }
           }
-          setProtectedPlaybackRate(player, video, speed);
-          if (!automatic && selected) {
-            const matching = player.getVariantTracks().find((track) =>
-              track.height === selected.height && track.bandwidth === selected.bandwidth &&
-              track.language === selected.language);
-            if (matching) {
-              player.selectVariantTrack(matching, true);
-            } else {
-              player.configure({ abr: { enabled: true } });
-              setQuality('auto');
-            }
-          }
-          updateQualityOptions();
-          if (playing) void video.play().catch(() => undefined);
           void qaTrace?.({ phase: 'reload-ok', current: currentRedgeGrant()?.ticketId });
         } catch (error) {
           if (qaTrace) {
@@ -788,6 +821,7 @@ export default function DrmVideo({
           if (!disposed) setFatal('Protected playback could not resume. Please reload the lesson.');
         } finally {
           restoringLicense = false;
+          reloadLicence = null;
           if (!disposed) setQualityBusy(false);
         }
       };
@@ -812,6 +846,12 @@ export default function DrmVideo({
             if (!detail?.handled) player.retryStreaming(delay);
             return;
           }
+        }
+        if (restoringLicense && reloadLicence && RELOAD_LICENCE_FAILURES.has(code)) {
+          // Hand the reload's own licence failure to the reload, which retries
+          // a temporary one and reports everything else.
+          reloadLicence.settle(detail);
+          return;
         }
         if (restoringLicense) return;
         if (redgeVideoId && redgeLoaded && code === shaka.util.Error.Code.EXPIRED) {
