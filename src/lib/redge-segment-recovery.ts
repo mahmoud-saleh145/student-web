@@ -59,7 +59,7 @@ export function isTransientSegmentFailure(error: ShakaErrorLike | null | undefin
  * before restarting streaming (1, 2, 4), or null once the budget is spent.
  */
 export function createSegmentRecovery(
-  now: () => number = Date.now,
+  now: () => number = () => performance.now(),
   limit = SEGMENT_RECOVERY_LIMIT,
   windowMs = SEGMENT_RECOVERY_WINDOW_MS,
 ) {

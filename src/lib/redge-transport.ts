@@ -125,11 +125,12 @@ export class RedgeCertificateCache {
 export const redgeCertificates = new RedgeCertificateCache();
 
 export function allowRedgeLicenseRecovery(
-  ticket: { ticketId: string; expiresAt: string } | null | undefined,
+  /** The session's live grant: null once it has expired (lib/redge-ticket-clock.ts). */
+  ticket: { ticketId: string } | null | undefined,
   previous: { ticketId: string; startedAt: number } | null,
   now: number,
 ): boolean {
-  return Boolean(ticket && Date.parse(ticket.expiresAt) > now &&
+  return Boolean(ticket &&
     (!previous || (previous.ticketId !== ticket.ticketId && now - previous.startedAt >= 10_000)));
 }
 
@@ -151,9 +152,10 @@ export class RedgeMediaRoutes {
   private pending?: { ticketId: string; work: Promise<MediaRouteSet> };
   private readonly currentTicket: () => string | null;
   private readonly fetchUrls: (ticketId: string) => Promise<string[]>;
-  private readonly now: () => number;
+  /** The SERVER's current time (epoch ms): signed `exp` values are never compared with the computer's clock. */
+  readonly now: () => number;
 
-  constructor(currentTicket: () => string | null, fetchUrls: (ticketId: string) => Promise<string[]>, now = Date.now) {
+  constructor(currentTicket: () => string | null, fetchUrls: (ticketId: string) => Promise<string[]>, now: () => number) {
     this.currentTicket = currentTicket;
     this.fetchUrls = fetchUrls;
     this.now = now;

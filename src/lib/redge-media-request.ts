@@ -69,7 +69,7 @@ export function registerRedgeMedia(
         const reason = redgeGatewayReason(failure?.[3]);
         if (failure?.[1] === 403) {
           observe?.({ phase: 'media-denied', ticket: first.ticket, current: successor ?? undefined,
-            status: 403, reason, expiresInMs: first.expires - Date.now(), track });
+            status: 403, reason, expiresInMs: first.expires - routes.now(), track });
         }
         if (cancellation.signal.aborted || !successor || successor === first.ticket ||
             failure?.[1] !== 403 || (reason !== 'expired' && reason !== 'ticket_unverifiable')) throw error;

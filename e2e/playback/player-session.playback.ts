@@ -15,7 +15,7 @@ const USER = { id: 'stu-e2e-1', fullName: 'E2E Student', phone: '01000000000' };
 
 type Call = { method: string; path: string; body: unknown; at: number };
 
-function ticketFor(n: number) {
+function ticketFor(n: number, ttlSeconds = 300) {
   return {
     ticketId: `tk-${n}`,
     // A renewed ticket carries DIFFERENT URLs, as the real backend's would. If
@@ -27,8 +27,8 @@ function ticketFor(n: number) {
     embedUrl: null,
     watermark: { primary: 'E2E Student', secondary: 'ID: e2e', sessionTag: 'e2e', opacity: 0.3, moveIntervalSeconds: 20 },
     captions: [],
-    expiresAt: new Date(Date.now() + 300_000).toISOString(),
-    ttlSeconds: 300,
+    expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+    ttlSeconds,
     resumePositionSeconds: 0,
     streamSessionId: 'stream-e2e',
     heartbeatIntervalSeconds: 10,
@@ -54,6 +54,8 @@ async function signIn(context: BrowserContext, baseURL: string) {
   ]);
 }
 
+type BeatPlan = { delayMs?: number; rotate?: boolean | 'due'; status?: number | null; terminate?: string };
+
 /** Stand-in backend. `terminateOnBeat` makes that heartbeat answer with a stop. */
 async function serve(
   page: Page,
@@ -70,9 +72,12 @@ async function serve(
     /**
      * Per-heartbeat behaviour, read when each heartbeat arrives: hold it for
      * `delayMs`, answer with an HTTP `status`, or answer 200 without rotating
-     * (the real server rotates only a ticket within a minute of expiry).
+     * (the real server rotates only a ticket within two heartbeats of expiry,
+     * which is what `rotate: 'due'` does), or end the ticket with `terminate`.
      */
-    heartbeat?: () => { delayMs?: number; rotate?: boolean; status?: number | null };
+    heartbeat?: () => BeatPlan;
+    /** Lifetime of every ticket issued from now on (default 300 s). */
+    ttlSeconds?: () => number;
   } = {},
 ) {
   const calls: Call[] = [];
@@ -81,8 +86,11 @@ async function serve(
   let beats = 0;
   let resumePosition = 0;
   const videoId = options.redgeManifest ? 'sintel-fixture' : VIDEO_ID;
+  /** Server-side (Node clock) expiry of every ticket handed out. */
+  const expiries = new Map<string, number>();
   const grant = (n: number) => {
-    const ticket = ticketFor(n);
+    const ticket = ticketFor(n, options.ttlSeconds?.());
+    expiries.set(ticket.ticketId, Date.parse(ticket.expiresAt));
     return options.redgeManifest
       ? { ...ticket, resumePositionSeconds: resumePosition, drm: { ...ticket.drm, licenseTransport: 'redge-proxy' } }
       : ticket;
@@ -123,7 +131,7 @@ async function serve(
         const signed = new URL(relative, MANIFEST);
         signed.searchParams.set('tid', manifest[1]!);
         signed.searchParams.set('sig', 'browser-test');
-        signed.searchParams.set('exp', String(Math.ceil(Date.now() / 1000) + 300));
+        signed.searchParams.set('exp', String(Math.floor(expiries.get(manifest[1]!)! / 1000)));
         return `<BaseURL>${signed.href.replaceAll('&', '&amp;')}</BaseURL>`;
       }) });
     }
@@ -170,7 +178,9 @@ async function serve(
             json: { success: false, error: { code: 'PLAYBACK_DENIED', message: 'E2E' } },
           });
         }
-        if (plan.rotate === false) return await ok({ ok: true, terminate: null, ticket: null });
+        if (plan.terminate) return await ok({ ok: false, terminate: { reason: plan.terminate } });
+        const due = (expiries.get(hb[1]!) ?? 0) - Date.now() < 2 * 10_000;
+        if (plan.rotate === false || (plan.rotate === 'due' && !due)) return await ok({ ok: true, terminate: null, ticket: null });
         stats.rotations += 1;
         return await ok({ ok: true, terminate: null, ticket: grant(beats) });
       } finally {
@@ -181,7 +191,7 @@ async function serve(
     if (/^playback\/tickets\//.test(path) && req.method() === 'DELETE') return ok({ ok: true });
     return ok({});
   });
-  return Object.assign(calls, { stats });
+  return Object.assign(calls, { stats, expiries });
 }
 
 function watchLicenceAndManifest(page: Page) {
@@ -635,11 +645,16 @@ test('Redge expiry reload sends no certificate request and only the licences it 
  * `rotate: false` stands in for the real server, which rotates only a ticket
  * within a minute of expiry; the fixture otherwise rotates on every beat.
  */
-async function playRedgeWithControlledBeats(page: Page, context: BrowserContext, baseURL: string) {
+async function playRedgeWithControlledBeats(
+  page: Page,
+  context: BrowserContext,
+  baseURL: string,
+  initial: BeatPlan & { ttlSeconds?: number } = {},
+) {
   await signIn(context, baseURL);
   const fixture = await redgeFixture(page);
-  const plan: { delayMs?: number; rotate?: boolean; status?: number | null } = { rotate: true };
-  const calls = await serve(page, { redgeManifest: fixture, heartbeat: () => ({ ...plan }) });
+  const plan: BeatPlan & { ttlSeconds?: number } = { rotate: true, ...initial };
+  const calls = await serve(page, { redgeManifest: fixture, heartbeat: () => ({ ...plan }), ttlSeconds: () => plan.ttlSeconds ?? 300 });
   await installKeyExpiry(page);
   await ensureWidevine(page);
   await page.goto('/player/sintel-fixture');
@@ -722,7 +737,9 @@ test('Redge renews on demand when the licence expires between heartbeats', async
 
 test('Redge reports a renewal that never produces a new ticket, after a bounded wait', async ({ page, context, baseURL }) => {
   test.skip(process.env.PLAYBACK_REDGE_SHAPE !== '1', 'requires an ON build with sintel-fixture selected');
-  const run = await playRedgeWithControlledBeats(page, context, baseURL!);
+  // A ticket close to its end: with more time left, the player would license one
+  // reload with it again (see the clock tests at the end of this file).
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { ttlSeconds: 28 });
   await normalRenewal(page, run);
   run.plan.rotate = false;
   // Past the 10 s reload-loop guard, so this exercises the renewal wait.
@@ -735,7 +752,9 @@ test('Redge reports a renewal that never produces a new ticket, after a bounded 
   expect(elapsed).toBeLessThan(32_000);
   // Bounded: spaced renewals only, never two at once, no reload, no ticket.
   expect(run.beatsSince(at).length).toBeGreaterThanOrEqual(2);
-  expect(run.beatsSince(at).length).toBeLessThanOrEqual(12);
+  // At most 10 spaced renewals, 2 timer beats, and 4 on-demand ones (5 s apart)
+  // from media requests once the 28 s ticket itself has ended.
+  expect(run.beatsSince(at).length).toBeLessThanOrEqual(16);
   expect(run.calls.stats.maxBeatsInFlight).toBe(1);
   expect(run.licencesSince(at)).toHaveLength(0);
   expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
@@ -777,10 +796,7 @@ async function startRedge(page: Page, context: BrowserContext, baseURL: string, 
   const fixture = await redgeFixture(page);
   const calls = await serve(page, { redgeManifest: fixture });
   await installKeyExpiry(page);
-  // Start the page clock 10:40 behind, so the tests' fastForward('10:40') lands
-  // on real time again: the stand-in backend stamps ticket expiry with Node's
-  // real clock, and a skewed page clock would see every new ticket as expired.
-  if (clock) await page.clock.install({ time: Date.now() - PARK_AFTER_MS });
+  if (clock) await page.clock.install({ time: Date.now() });
   await ensureWidevine(page);
   await page.goto('/player/sintel-fixture');
   await startPlaying(page);
@@ -926,4 +942,144 @@ test('a licence that outlives its ticket rides through rotations, then reloads o
   expect(totals).toMatchObject({ loads: 1, expiryReloads: 1, certificateRequests: certificatesAtStart, licenceRequests: licencesAtStart + 1, segmentRecoveries: 0 });
   expect(totals.playingSeconds).toBeGreaterThan(30);
   expect(reports().every(({ body }) => !('fatal' in (body as object)))).toBe(true);
+});
+
+// --- The computer's clock is wrong, or changes while playing (2026-12-18) ----
+//
+// Only the page's wall clock (`Date`) is moved here; `performance.now()` and the
+// stand-in backend keep real time, as on a computer whose clock is set wrong.
+
+async function installWallClock(page: Page, offsetMs: number) {
+  await page.addInitScript((initial) => {
+    const Real = Date;
+    const state = window as unknown as { __e2eClockOffset: number };
+    state.__e2eClockOffset = initial;
+    const now = () => Real.now() + state.__e2eClockOffset;
+    window.Date = new Proxy(Real, {
+      construct: (target, args, self) => Reflect.construct(target, args.length ? args : [now()], self),
+      apply: () => new Real(now()).toString(),
+      get: (target, key) => (key === 'now' ? now : Reflect.get(target, key)),
+    });
+  }, offsetMs);
+}
+const setWallClock = (page: Page, offsetMs: number) =>
+  page.evaluate((ms) => { (window as unknown as { __e2eClockOffset: number }).__e2eClockOffset = ms; }, offsetMs);
+const advances = async (page: Page, seconds: number) => {
+  const from = await currentTime(page);
+  await expect.poll(() => currentTime(page), { timeout: 30_000 }).toBeGreaterThan(from + seconds);
+};
+const spentTicketUses = (calls: Awaited<ReturnType<typeof serve>>) => calls.filter((c) => {
+  const id = /^playback\/tickets\/(tk-\d+)\/(?:dash|widevine)/.exec(c.path)?.[1];
+  return id !== undefined && c.at > calls.expiries.get(id)!;
+});
+
+for (const minutes of [0, 6, -6, 30, -30]) {
+  test(`Redge plays, rotates and renews once with the computer clock ${minutes} minutes off`, async ({ page, context, baseURL }) => {
+    test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+    await installWallClock(page, minutes * 60_000);
+    // Short tickets, rotated only when due, as the real server does.
+    const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: 'due', ttlSeconds: 40 });
+    expect(Math.round(await page.evaluate(() => Date.now()) / 60_000 - Date.now() / 60_000) - minutes).toBeCloseTo(0);
+    const atStart = run.calls.filter(isRedgeLicence).length;
+    await expect.poll(() => run.calls.stats.rotations, { timeout: 60_000 }).toBeGreaterThanOrEqual(2);
+    await advances(page, 2);
+    expect(run.calls.filter(isRedgeLicence)).toHaveLength(atStart);
+    expect(await sameElement(page)).toBe('original-element');
+
+    const at = await run.expire();
+    await expect.poll(() => run.licencesSince(at).length, { timeout: 20_000 }).toBe(1);
+    await advances(page, 4);
+    expect(run.licencesSince(at)).toHaveLength(1);
+    expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+    expect(run.calls.stats.maxBeatsInFlight).toBe(1);
+    expect(spentTicketUses(run.calls)).toHaveLength(0);
+    await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+    console.log('[e2e-clock] ' + JSON.stringify({ minutes, licencesAtStart: atStart, rotations: run.calls.stats.rotations,
+      certificates: run.calls.filter(isRedgeCertificate).length, licencesAfterExpiry: run.licencesSince(at).length }));
+  });
+}
+
+test('changing the computer clock while a Redge lesson plays costs no request and no interruption', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  await installWallClock(page, 0);
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: 'due', ttlSeconds: 40 });
+  const atStart = run.calls.filter(isRedgeLicence).length;
+  for (const minutes of [30, -30, 6, 0]) {
+    await setWallClock(page, minutes * 60_000);
+    // Outside the buffer, so segments are really requested under the new clock.
+    await page.evaluate(() => { document.querySelector('video')!.currentTime += 60; });
+    await advances(page, 10);
+  }
+  expect(run.calls.stats.rotations).toBeGreaterThanOrEqual(1);
+  expect(run.calls.filter(isRedgeLicence)).toHaveLength(atStart);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+  expect(spentTicketUses(run.calls)).toHaveLength(0);
+  expect(await sameElement(page)).toBe('original-element');
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
+});
+
+test('a licence the CDM ends early is renewed once on the same live ticket, never repeatedly', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  await installWallClock(page, 0);
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: 'due' });
+  await setWallClock(page, 30 * 60_000);
+  const first = await run.expire();
+  await expect.poll(() => run.licencesSince(first).length, { timeout: 20_000 }).toBe(1);
+  // The server was asked before the ticket was used again.
+  expect(run.beatsSince(first)[0]!.at).toBeLessThanOrEqual(run.licencesSince(first)[0]!.at);
+  expect(run.licencesSince(first)[0]!.path).toContain('tk-0/');
+  await advances(page, 4);
+  // Past the 10 s reload-loop guard, so only the once-per-ticket rule applies.
+  await expect.poll(() => Date.now() - run.licencesSince(first)[0]!.at, { timeout: 20_000 }).toBeGreaterThan(11_000);
+  const second = await run.expire();
+  await expect(page.getByText(FATAL)).toBeVisible({ timeout: 35_000 });
+  expect(run.licencesSince(second)).toHaveLength(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('a slow computer clock does not keep an expired Redge ticket in use', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  await installWallClock(page, -30 * 60_000);
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: false, ttlSeconds: 15 });
+  await expect.poll(() => Date.now() > run.calls.expiries.get('tk-0')! + 500, { timeout: 20_000 }).toBe(true);
+  const at = Date.now();
+  const segments: string[] = [];
+  page.on('request', (r) => { if (/[?&]tid=/.test(r.url())) segments.push(r.url()); });
+  await page.evaluate(() => { document.querySelector('video')!.currentTime += 300; });
+  await expect(page.getByText(FATAL_ANY)).toBeVisible({ timeout: 30_000 });
+  expect(segments).toHaveLength(0);
+  expect(run.licencesSince(at)).toHaveLength(0);
+  expect(spentTicketUses(run.calls)).toHaveLength(0);
+});
+
+test('a revoked Redge ticket ends playback whatever the computer clock says', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  await installWallClock(page, -30 * 60_000);
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: false });
+  run.plan.terminate = 'Session revoked';
+  const at = Date.now();
+  await expect(page.locator('video')).toHaveCount(0, { timeout: 20_000 });
+  await page.waitForTimeout(3_000);
+  expect(run.licencesSince(at)).toHaveLength(0);
+  expect(run.calls.filter((c) => isRedgeManifest(c) && c.at >= at)).toHaveLength(0);
+  expect(run.calls.filter(isTicketIssue)).toHaveLength(1);
+});
+
+test('a Redge tab frozen past its ticket recovers through one server-checked ticket request', async ({ page, context, baseURL }) => {
+  test.skip(REDGE_SHAPE(), 'requires PLAYBACK_REDGE_SHAPE=1');
+  await page.clock.install({ time: Date.now() + 30 * 60_000 });
+  const run = await playRedgeWithControlledBeats(page, context, baseURL!, { rotate: 'due' });
+  run.plan.terminate = 'PLAYBACK_TICKET_EXPIRED';
+  const at = Date.now();
+  page.on('request', (r) => { if (/\/playback\/videos\/[^/]+\/ticket$/.test(r.url())) run.plan.terminate = undefined; });
+  // Six minutes pass for the page in one step, as after a frozen background tab.
+  await page.clock.fastForward(360_000);
+  const expired = await run.expire();
+  await expect.poll(() => run.licencesSince(expired).length, { timeout: 30_000 }).toBe(1);
+  await page.evaluate(() => document.querySelector('video')?.play()).catch(() => undefined);
+  await advances(page, 4);
+  expect(run.calls.filter((c) => isTicketIssue(c) && c.at >= at)).toHaveLength(1);
+  expect(run.licencesSince(expired)).toHaveLength(1);
+  expect(run.calls.stats.maxBeatsInFlight).toBe(1);
+  await expect(page.getByText(FATAL_ANY)).toHaveCount(0);
 });
