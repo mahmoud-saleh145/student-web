@@ -52,7 +52,14 @@ describe('DrmVideo Shaka wiring', () => {
   });
 
   it('applies explicit software Widevine only to Redge and preserves the legacy DRM branch', () => {
-    assert.match(code, /\[widevine\]: redgeVideoId \? \{\s*videoRobustness: 'SW_SECURE_DECODE',\s*audioRobustness: 'SW_SECURE_CRYPTO',\s*\} : \{\s*videoRobustness: \['HW_SECURE_ALL'\],\s*audioRobustness: \['HW_SECURE_ALL'\]/);
+    assert.match(code, /\[widevine\]: redgeVideoId \? \{\s*videoRobustness: 'SW_SECURE_DECODE',\s*audioRobustness: 'SW_SECURE_CRYPTO',\s*\.\.\.\(redgeCertificate \? \{ serverCertificate: new Uint8Array\(redgeCertificate\) \} : \{\}\),\s*\} : \{\s*videoRobustness: \['HW_SECURE_ALL'\],\s*audioRobustness: \['HW_SECURE_ALL'\]/);
+  });
+
+  it('keeps the Redge service certificate per tab, for Redge only, and drops it if the CDM refuses it', () => {
+    assert.match(code, /const redgeCertificate = redgeVideoId \? await redgeCertificates\.get\(/);
+    assert.match(code, /wrapRedgeChallenge\(REDGE_SERVICE_CERTIFICATE_REQUEST, redgeVideoId\)/);
+    assert.equal(code.match(/redgeCertificates\.forget\(\)/g)?.length, 2);
+    assert.match(code, /code === shaka\.util\.Error\.Code\.INVALID_SERVER_CERTIFICATE\) redgeCertificates\.forget\(\)/);
   });
 
   it('never references the absent shaka.drm namespace or gumlet helper', () => {
@@ -669,9 +676,9 @@ test('disposed player initialization stops before installing Redge filters or lo
 });
 
 test('Redge distinguishes initial load, expiry recovery, certificate and license in its local trace', () => {
-  assert.match(code, /if \(redgeVideoId\) \{\s*mark\('RD_INITIAL_LOAD'\);\s*await player\.load/);
+  assert.match(code, /if \(redgeVideoId\) \{\s*mark\('RD_INITIAL_LOAD'\);\s*redgeStats\?\.count\('loads'\);\s*await player\.load/);
   assert.match(code, /Code\.EXPIRED\) \{\s*mark\('RD_CDM_EXPIRED'\)/);
-  assert.match(code, /mark\('RD_EXPIRY_RELOAD'\);\s*void restoreExpiredLicense\(\)/);
+  assert.match(code, /mark\('RD_EXPIRY_RELOAD'\);\s*redgeStats\?\.count\('expiryReloads'\);\s*void restoreExpiredLicense\(\)/);
   assert.match(code, /mark\(challenge\.byteLength < 50 \? 'RD_CERT_REQ' : 'RD_LICENSE_REQ'\)/);
   assert.match(code, /data-redge-test-trace=\{process\.env\.NODE_ENV === 'development'/);
 });

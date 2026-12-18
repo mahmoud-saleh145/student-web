@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { allowRedgeLicenseRecovery, redgeProxyRoutes, unwrapRedgeResponse, wrapRedgeChallenge } from './redge-transport.ts';
+import { allowRedgeLicenseRecovery, REDGE_SERVICE_CERTIFICATE_REQUEST, RedgeCertificateCache, redgeProxyRoutes, widevineServiceCertificate, unwrapRedgeResponse, wrapRedgeChallenge } from './redge-transport.ts';
 import { REDGE_DIAGNOSTIC_ACTIVE, REDGE_DIAGNOSTIC_VIDEO, redgeDiagnosticId, redgeHttpFailure, redgeResponseMetadata } from './redge-diagnostic.ts';
 
 test('production diagnostic targets the legacy preview and expires automatically', () => {
@@ -149,4 +149,47 @@ test('cannot adopt a response bound to a different ticket or use an alternate or
   const routes = new RedgeMediaRoutes(() => 'new', async () => [next], () => 1000);
   assert.throws(() => routes.remember('new', [next.replace('tid=new', 'tid=other')]));
   await assert.rejects(routes.media([next.replace('media.example', 'other.example')]));
+});
+test('the service certificate request is sent as a Redge certificate challenge', () => {
+  assert.deepEqual([...REDGE_SERVICE_CERTIFICATE_REQUEST], [0x08, 0x04]);
+  assert.equal(JSON.parse(wrapRedgeChallenge(REDGE_SERVICE_CERTIFICATE_REQUEST, 'video_1')).kind, 'certificate');
+});
+
+test('the Redge certificate is loaded once and shared, even by concurrent callers', async () => {
+  const cache = new RedgeCertificateCache();
+  let loads = 0;
+  const load = async () => { loads += 1; return new Uint8Array([1, 2, 3]).buffer; };
+  const [a, b] = await Promise.all([cache.get(load), cache.get(load)]);
+  const c = await cache.get(load);
+  assert.equal(loads, 1);
+  assert.deepEqual([a, b, c].map((x) => x && [...new Uint8Array(x)]), [[1, 2, 3], [1, 2, 3], [1, 2, 3]]);
+});
+
+test('a failed, empty or refused certificate load is not kept, so the next caller tries again', async () => {
+  const cache = new RedgeCertificateCache();
+  let loads = 0;
+  const outcomes: Array<() => Promise<ArrayBuffer | null>> = [
+    async () => { throw new Error('503'); },
+    async () => null,
+    async () => new ArrayBuffer(0),
+    async () => new Uint8Array([9]).buffer,
+  ];
+  const results = [];
+  for (let i = 0; i < 5; i++) results.push(await cache.get(() => { loads += 1; return outcomes[Math.min(loads - 1, 3)]!(); }));
+  assert.deepEqual(results.map((x) => x && [...new Uint8Array(x)]), [null, null, null, [9], [9]]);
+  assert.equal(loads, 4);
+  cache.forget();
+  await cache.get(async () => { loads += 1; return new Uint8Array([7]).buffer; });
+  assert.equal(loads, 5);
+});
+test('the service certificate is taken out of its SignedMessage (type 5, field 2) and nothing else is accepted', () => {
+  const cert = [0x0a, 0x03, 0x01, 0x02, 0x03];
+  const signed = new Uint8Array([0x08, 0x05, 0x12, cert.length, ...cert, 0x1a, 0x02, 0xaa, 0xbb]).buffer;
+  assert.deepEqual([...new Uint8Array(widevineServiceCertificate(signed)!)], cert);
+  // A licence (type 2), a truncated message, an empty field and plain bytes are refused.
+  assert.equal(widevineServiceCertificate(new Uint8Array([0x08, 0x02, 0x12, 0x01, 0x00]).buffer), null);
+  assert.equal(widevineServiceCertificate(new Uint8Array([0x08, 0x05, 0x12, 0x09, 0x01]).buffer), null);
+  assert.equal(widevineServiceCertificate(new Uint8Array([0x08, 0x05, 0x12, 0x00]).buffer), null);
+  assert.equal(widevineServiceCertificate(new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).buffer), null);
+  assert.equal(widevineServiceCertificate(new ArrayBuffer(0)), null);
 });

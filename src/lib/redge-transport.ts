@@ -38,6 +38,92 @@ export function unwrapRedgeResponse(buffer: ArrayBuffer | ArrayBufferView, field
 
 type MediaRouteSet = { ticketId: string; urls: Map<string, URL> };
 
+/**
+ * The Widevine "service certificate request" a CDM sends before its first
+ * licence request in a MediaKeys instance (protobuf: SignedMessage type 4).
+ * Answered by the same licence route, as kind "certificate".
+ */
+export const REDGE_SERVICE_CERTIFICATE_REQUEST = new Uint8Array([0x08, 0x04]);
+
+/**
+ * The certificate inside a licence server's answer to
+ * REDGE_SERVICE_CERTIFICATE_REQUEST.
+ *
+ * The answer is a Widevine SignedMessage (type 5, SERVICE_CERTIFICATE) whose
+ * field 2 carries the signed DRM certificate. A CDM accepts the whole message
+ * through a session update, but `MediaKeys.setServerCertificate` refuses it
+ * (Chrome: INVALID_SERVER_CERTIFICATE, verified 2026-12-18), so only field 2
+ * is kept. Returns null for anything else.
+ */
+export function widevineServiceCertificate(response: ArrayBuffer): ArrayBuffer | null {
+  const bytes = new Uint8Array(response);
+  let offset = 0;
+  let type: number | null = null;
+  let msg: Uint8Array<ArrayBuffer> | null = null;
+  const varint = (): number => {
+    let value = 0;
+    for (let shift = 0; shift < 35; shift += 7) {
+      if (offset >= bytes.length) throw new Error('truncated');
+      const byte = bytes[offset++]!;
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return value;
+    }
+    throw new Error('varint too long');
+  };
+  try {
+    while (offset < bytes.length) {
+      const key = varint();
+      const field = Math.floor(key / 8);
+      const wire = key % 8;
+      if (wire === 0) {
+        const value = varint();
+        if (field === 1) type = value;
+      } else if (wire === 2) {
+        const length = varint();
+        if (offset + length > bytes.length) return null;
+        if (field === 2) msg = bytes.slice(offset, offset + length);
+        offset += length;
+      } else if (wire === 5) offset += 4;
+      else if (wire === 1) offset += 8;
+      else return null;
+    }
+  } catch {
+    return null;
+  }
+  if (offset !== bytes.length || type !== 5 || !msg || msg.length === 0) return null;
+  return msg.buffer;
+}
+
+/**
+ * Keeps the Redge Widevine service certificate for the life of the tab.
+ *
+ * Without it every Shaka load builds a new MediaKeys, whose CDM asks the
+ * licence route for the certificate again: one extra API round trip and one
+ * extra Redge request per expiry reload. The certificate is the licence
+ * service's public certificate - the same for every viewer and video - so it
+ * authorises nothing; reusing it only skips that request.
+ *
+ * A failed or empty load is not kept, so the next caller tries again; until
+ * then the player simply lets the CDM ask, as it always did.
+ */
+export class RedgeCertificateCache {
+  private pending: Promise<ArrayBuffer | null> | null = null;
+
+  async get(load: () => Promise<ArrayBuffer | null>): Promise<ArrayBuffer | null> {
+    const current = this.pending ??= load().then((value) => (value && value.byteLength > 0 ? value : null), () => null);
+    const certificate = await current;
+    if (!certificate && this.pending === current) this.pending = null;
+    return certificate;
+  }
+
+  /** Drops the kept certificate (for example after the CDM refused it). */
+  forget(): void {
+    this.pending = null;
+  }
+}
+
+export const redgeCertificates = new RedgeCertificateCache();
+
 export function allowRedgeLicenseRecovery(
   ticket: { ticketId: string; expiresAt: string } | null | undefined,
   previous: { ticketId: string; startedAt: number } | null,
