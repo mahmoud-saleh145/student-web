@@ -20,6 +20,7 @@ import { broadcastPlaybackReleased, createPlaybackTabLock, openPlaybackChannel }
 import { terminationErrorCode } from '@/lib/playback-termination';
 import { WEB_REQUEST_HEADER } from '@/lib/web-request';
 import { redgeProxyRoutes } from '@/lib/redge-transport';
+import { withRequestTime } from '@/lib/redge-ticket-clock';
 import { qk } from '@/lib/query-keys';
 import { useSession, useTranslation } from '@/lib/session-context';
 import { usePlayerStore } from '@/store/stores';
@@ -91,8 +92,10 @@ async function requestPlaybackTicket(videoId: string): Promise<PlaybackTicket> {
   // the field rejects it, and the request is then repeated without it.
   const platform = detectPlaybackPlatform();
   const body = playbackTicketRequestBody(platform);
-  const requestTicket = (payload: object) =>
-    api.post<PlaybackTicket>(`playback/videos/${videoId}/ticket`, payload);
+  const requestTicket = async (payload: object) => {
+    const sentAt = performance.now();
+    return withRequestTime(await api.post<PlaybackTicket>(`playback/videos/${videoId}/ticket`, payload), sentAt);
+  };
   if (process.env.NEXT_PUBLIC_REDGE_WIDEVINE === 'true' && platform === 'web' &&
       /Windows NT (?:10|11)\.0/.test(navigator.userAgent) &&
       /(?:Chrome|Edg)\/\d+/.test(navigator.userAgent)) {
@@ -351,8 +354,11 @@ function ProtectedPlayer({
       session = new PlaybackSession<PlaybackTicket>(
         ticket,
         {
-          heartbeat: (id, body, signal) =>
-            api.post<HeartbeatReply<PlaybackTicket>>(`playback/tickets/${id}/heartbeat`, body, { signal }),
+          heartbeat: async (id, body, signal) => {
+            const sentAt = performance.now();
+            const reply = await api.post<HeartbeatReply<PlaybackTicket>>(`playback/tickets/${id}/heartbeat`, body, { signal });
+            return reply?.ticket ? { ...reply, ticket: withRequestTime(reply.ticket, sentAt) } : reply;
+          },
           progress: (body) => api.post('progress', body),
           release: (id) => api.delete(`playback/tickets/${id}`),
           releaseOnUnload: (id) => {

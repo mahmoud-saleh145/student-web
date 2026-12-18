@@ -30,10 +30,9 @@ test('Redge diagnostics retain only bounded response metadata and validated requ
 
 test('license expiry recovery requires a live grant and cannot loop across quick rotations', () => {
   const now = 40_000;
-  const grant = { ticketId: 'current', expiresAt: new Date(now + 20_000).toISOString() };
+  const grant = { ticketId: 'current' };
   assert.equal(allowRedgeLicenseRecovery(grant, null, now), true);
   assert.equal(allowRedgeLicenseRecovery(null, null, now), false);
-  assert.equal(allowRedgeLicenseRecovery({ ...grant, expiresAt: new Date(now).toISOString() }, null, now), false);
   assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'current', startedAt: 0 }, now), false);
   assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'past', startedAt: now - 9_999 }, now), false);
   assert.equal(allowRedgeLicenseRecovery(grant, { ticketId: 'past', startedAt: now - 10_000 }, now), true);

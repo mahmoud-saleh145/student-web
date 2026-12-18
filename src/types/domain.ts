@@ -217,6 +217,8 @@ export interface PlaybackTicket {
   captions: CaptionTrack[];
   expiresAt: string;
   ttlSeconds: number;
+  /** Set by the player page, never by the server: see lib/redge-ticket-clock.ts. */
+  requestedAtMs?: number;
   resumePositionSeconds: number;
   streamSessionId: string;
   heartbeatIntervalSeconds: number;
